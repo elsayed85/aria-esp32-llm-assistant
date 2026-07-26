@@ -1,0 +1,75 @@
+# ESP32-S3-AUDIO-Board — quick actions
+# Usage: `make <target>`  (run `make` or `make help` to list everything)
+
+# ---- config (override on the CLI, e.g. `make deploy PORT=/dev/cu.usbmodem1201`) ----
+VENV     ?= .venv
+PY       := $(VENV)/bin/python
+MPREMOTE := $(VENV)/bin/mpremote
+ESPTOOL  := $(VENV)/bin/esptool.py
+PORT     ?= /dev/cu.usbmodem1101
+FIRMWARE ?= voice_server.py
+BACKUP   ?= refs/main_backup.py
+DASH_URL ?= http://127.0.0.1:8000
+
+MP := $(MPREMOTE) connect $(PORT)
+
+.DEFAULT_GOAL := help
+
+# ---- meta ----
+.PHONY: help
+help: ## Show this help
+	@echo "ESP32-S3-AUDIO-Board — make targets:"
+	@grep -E '^[a-zA-Z_ -]+:.*?## .*$$' $(MAKEFILE_LIST) \
+		| awk 'BEGIN {FS = ":.*?## "}; {printf "  \033[36m%-16s\033[0m %s\n", $$1, $$2}'
+	@echo
+	@echo "Vars: PORT=$(PORT)  FIRMWARE=$(FIRMWARE)"
+
+.PHONY: activate
+activate: ## Print the command to activate the venv in your shell
+	@echo "Run this in your shell (make can't change the parent shell):"
+	@echo "  source $(VENV)/bin/activate"
+
+# ---- dashboard ----
+.PHONY: dashboard dash
+dashboard dash: ## Run the Aria dashboard (venv python, auto-loads .env) and open the browser
+	@echo "Starting dashboard at $(DASH_URL) (Ctrl-C to stop)"
+	@( sleep 2 && open $(DASH_URL) ) &
+	$(PY) dashboard.py
+
+# ---- firmware / board ----
+.PHONY: deploy redeploy
+deploy redeploy: ## Copy $(FIRMWARE) -> :main.py and reset the board
+	$(MP) fs cp $(FIRMWARE) :main.py
+	$(MP) reset
+	@echo "Deployed $(FIRMWARE) as :main.py and reset. Board re-enumerates in ~2-4s."
+
+.PHONY: rollback
+rollback: ## Restore $(BACKUP) -> :main.py and reset (undo a bad deploy)
+	$(MP) fs cp $(BACKUP) :main.py
+	$(MP) reset
+	@echo "Rolled back to $(BACKUP) and reset."
+
+.PHONY: reset
+reset: ## Soft-reset the board
+	$(MP) reset
+
+.PHONY: repl
+repl: ## Open a MicroPython REPL on the board (Ctrl-] to exit)
+	$(MP) repl
+
+.PHONY: ls
+ls: ## List files on the board filesystem
+	$(MP) fs ls
+
+.PHONY: run
+run: ## Run a script on the board without copying (make run FILE=demo.py)
+	$(MP) run $(FILE)
+
+.PHONY: cp
+cp: ## Copy a file to the board (make cp FILE=lib/es8311.py DEST=:lib/es8311.py)
+	$(MP) fs cp $(FILE) $(DEST)
+
+# ---- self-tests ----
+.PHONY: test-tools
+test-tools: ## Self-test the keyless Claude tools (weather/time/etc.)
+	$(PY) agent_tools.py

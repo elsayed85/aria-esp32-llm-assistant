@@ -1,0 +1,1192 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#04060b">
+<title>Aria</title>
+<script type="importmap">
+{ "imports": {
+  "three": "https://unpkg.com/three@0.160.0/build/three.module.js",
+  "three/addons/": "https://unpkg.com/three@0.160.0/examples/jsm/"
+}}
+</script>
+<style>
+  :root{
+    color-scheme: dark;
+    --plane:#04060b; --ink:#eef3fb; --ink-2:#aeb8c9; --muted:#68727f; --accent:#6aa8ff;
+    --good:#22c55e; --warning:#f5a524; --critical:#ef4b4b;
+    --glass:rgba(255,255,255,.05); --glass-2:rgba(255,255,255,.08); --line:rgba(255,255,255,.10);
+    --line-strong:rgba(255,255,255,.2);
+    --c1:#4aa3ff; --c2:#7fd6ff; --glow:rgba(74,163,255,.55);
+    --shadow:0 30px 80px -30px rgba(0,0,0,.85), 0 2px 10px -3px rgba(0,0,0,.6);
+  }
+  *{box-sizing:border-box}
+  html,body{height:100%;margin:0}
+  body{height:100dvh;overflow:hidden;background:var(--plane);color:var(--ink);
+    font:15px/1.5 -apple-system,BlinkMacSystemFont,"SF Pro Text","Segoe UI",system-ui,sans-serif;
+    -webkit-font-smoothing:antialiased;cursor:default}
+  button{font:inherit;cursor:pointer;color:inherit}
+  ::selection{background:rgba(106,168,255,.3)}
+  ::-webkit-scrollbar{width:7px}::-webkit-scrollbar-thumb{background:var(--line);border-radius:8px}
+  [hidden]{display:none !important}
+
+  /* ---- backdrop ---- */
+  .bg{position:fixed;inset:0;z-index:-3;background:
+    radial-gradient(120% 90% at 50% 42%, rgba(20,26,42,.9), rgba(4,6,11,1) 72%)}
+  .aurora{position:fixed;inset:-25vmax;z-index:-2;pointer-events:none;filter:blur(90px);opacity:.5}
+  .aurora::before,.aurora::after{content:"";position:absolute;border-radius:50%;transition:background 1.2s ease}
+  .aurora::before{width:62vmax;height:62vmax;top:-14vmax;left:-8vmax;
+    background:radial-gradient(circle,var(--auraA,rgba(80,140,255,.4)),transparent 62%);animation:drift1 30s ease-in-out infinite}
+  .aurora::after{width:56vmax;height:56vmax;bottom:-16vmax;right:-10vmax;
+    background:radial-gradient(circle,var(--auraB,rgba(150,110,255,.38)),transparent 62%);animation:drift2 36s ease-in-out infinite}
+  @keyframes drift1{50%{transform:translate(9vmax,7vmax) scale(1.12)}}
+  @keyframes drift2{50%{transform:translate(-8vmax,-6vmax) scale(1.1)}}
+  .vign{position:fixed;inset:0;z-index:2;pointer-events:none;
+    background:radial-gradient(120% 120% at 50% 50%,transparent 55%,rgba(0,0,0,.55) 100%)}
+
+  /* ---- the model ---- */
+  #scene,#viz{position:fixed;inset:0;width:100%;height:100%;z-index:0;display:block}
+  #hit{position:fixed;inset:0;z-index:1;cursor:pointer}          /* tap anywhere on the orb to talk */
+  @media (prefers-reduced-motion: reduce){.aurora{opacity:.3}}
+
+  /* ---- chrome: auto-hiding overlays ---- */
+  .chrome{opacity:0;pointer-events:none;transition:opacity .45s ease}
+  body.active .chrome,body.ui-open .chrome{opacity:1;pointer-events:auto}
+  body.incall .callbar{opacity:1;pointer-events:auto}
+
+  .topbar{position:fixed;top:0;left:0;right:0;z-index:20;display:flex;align-items:center;gap:12px;
+    padding:16px 20px;background:linear-gradient(180deg,rgba(4,6,11,.6),transparent)}
+  .mark{display:flex;align-items:center;gap:11px}
+  .mark .glyph{width:26px;height:26px;border-radius:8px;
+    background:conic-gradient(from 210deg,var(--c1),var(--c2),#6ee7ff,var(--c1));
+    box-shadow:0 0 16px var(--glow),inset 0 0 6px rgba(255,255,255,.4);transition:background .6s}
+  .mark h1{font-size:15.5px;font-weight:600;letter-spacing:.02em;margin:0}
+  .mark .sub{font-size:11px;color:var(--muted);margin-top:-2px;text-transform:uppercase;letter-spacing:.14em}
+  .spacer{flex:1}
+  .chip{display:inline-flex;align-items:center;gap:7px;font-size:12px;color:var(--ink-2);
+    padding:6px 12px;border-radius:999px;background:var(--glass);border:1px solid var(--line);white-space:nowrap;
+    backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px)}
+  .chip.click{cursor:pointer;transition:.18s}.chip.click:hover{border-color:var(--line-strong);color:var(--ink)}
+  .live{width:8px;height:8px;border-radius:50%;background:var(--muted)}
+  .live.on{background:var(--good);box-shadow:0 0 10px rgba(34,197,94,.8);animation:beat 2.4s ease-in-out infinite}
+  .live.off{background:var(--critical);box-shadow:0 0 10px rgba(239,75,75,.7)}
+  @keyframes beat{0%,100%{opacity:1}50%{opacity:.5}}
+  .iconbtn{border:1px solid var(--line);background:var(--glass);color:var(--ink-2);border-radius:11px;
+    width:38px;height:38px;display:grid;place-items:center;font-size:15px;transition:.16s;
+    backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px)}
+  .iconbtn:hover{border-color:var(--line-strong);color:var(--ink);transform:translateY(-1px)}
+  .iconbtn.warn:hover{border-color:rgba(239,75,75,.6);color:#ffb3b3}
+
+  /* ---- live captions: a status pill that hugs the orb + a low subtitle line ---- */
+  /* status is a compact glass pill shown only while active — never bare text floating over the orb */
+  .cap{position:fixed;left:50%;bottom:18.5vh;z-index:10;
+    display:inline-flex;align-items:center;gap:9px;padding:7px 15px 7px 13px;border-radius:999px;
+    background:var(--glass);border:1px solid var(--line);
+    backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px);
+    opacity:0;transform:translate(-50%,6px);transition:opacity .35s ease,transform .35s ease;pointer-events:none}
+  .cap.show{opacity:1;transform:translate(-50%,0)}
+  /* subtitle: closed-caption style — sits low & clear of the orb, one turn at a time, soft crossfade */
+  .speech{position:fixed;left:50%;bottom:10.5vh;z-index:10;width:min(720px,90vw);
+    text-align:center;pointer-events:none;
+    font-size:clamp(17px,2.3vh,23px);font-weight:600;letter-spacing:-.01em;line-height:1.4;color:var(--ink);
+    display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden;
+    opacity:0;transform:translate(-50%,12px);transition:opacity .45s ease,transform .45s ease;
+    text-shadow:0 2px 22px rgba(0,0,0,.72),0 0 3px rgba(0,0,0,.55)}
+  .speech.show{opacity:1;transform:translate(-50%,0)}
+  .speech.you{color:var(--ink-2);font-weight:500;font-style:italic;
+    font-size:clamp(14px,1.9vh,18px)}
+  .speech:empty{display:none}
+  .cap .dot{width:7px;height:7px;border-radius:50%;flex:none;background:var(--dot,#8ab4ff);
+    color:var(--dot,#8ab4ff);box-shadow:0 0 10px 1px currentColor;animation:dotpulse 1.6s ease-in-out infinite}
+  .cap b{font-size:13px;font-weight:600;letter-spacing:.02em;color:var(--ink)}
+  .cap b .dots::after{content:"";animation:elip 1.4s steps(4,end) infinite}
+  @keyframes elip{0%{content:""}25%{content:"."}50%{content:".."}75%{content:"..."}}
+  @keyframes dotpulse{0%,100%{opacity:.5}50%{opacity:1}}
+
+  /* ---- call bar ---- */
+  .callbar{position:fixed;left:50%;transform:translateX(-50%);bottom:5.5vh;z-index:20;
+    display:flex;align-items:center;gap:12px}
+  .callbadge{display:inline-flex;align-items:center;gap:8px;padding:8px 15px;border-radius:999px;
+    border:1px solid rgba(34,197,94,.5);background:rgba(34,197,94,.12);color:#a7f3d0;font-size:12px;font-weight:600;
+    backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px)}
+  .callbadge .live{background:#22c55e;box-shadow:0 0 8px #22c55e;animation:callpulse 1.4s ease-in-out infinite}
+  @keyframes callpulse{0%,100%{opacity:.5}50%{opacity:1}}
+  .endcall{display:inline-flex;align-items:center;gap:8px;padding:9px 20px;border-radius:999px;
+    border:1px solid rgba(239,75,75,.45);background:rgba(239,75,75,.15);color:#ffb3b3;font-size:13px;font-weight:600;
+    transition:.16s;backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px)}
+  .endcall:hover{background:rgba(239,75,75,.26);border-color:rgba(239,75,75,.7)}
+  .endcall span{font-size:9px}
+
+  /* ---- bottom dock (hint + type) ---- */
+  .dock{position:fixed;left:50%;transform:translateX(-50%);bottom:5.5vh;z-index:15;
+    display:flex;align-items:center;gap:10px}
+  body.incall .dock{display:none}
+  .dock .hint{display:inline-flex;align-items:center;gap:9px;padding:9px 16px;border-radius:999px;
+    background:var(--glass);border:1px solid var(--line);color:var(--ink-2);font-size:13px;
+    backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px)}
+  .dock .hint kbd{font:inherit;font-size:11px;padding:2px 7px;border-radius:6px;background:var(--glass-2);
+    border:1px solid var(--line);color:var(--ink)}
+
+  /* ---- composer ---- */
+  .composer-wrap{position:fixed;left:50%;transform:translateX(-50%);bottom:5vh;z-index:25;width:min(680px,92vw)}
+  .composer{display:flex;gap:8px;align-items:center;background:rgba(12,16,24,.85);border:1px solid var(--line);
+    border-radius:16px;padding:6px 6px 6px 15px;box-shadow:var(--shadow);
+    backdrop-filter:blur(20px);-webkit-backdrop-filter:blur(20px)}
+  .composer:focus-within{border-color:var(--line-strong)}
+  .composer .mode{display:inline-flex;gap:2px}
+  .composer .mode button{border:0;background:transparent;color:var(--muted);font-size:11.5px;padding:6px 9px;border-radius:9px}
+  .composer .mode button[aria-pressed="true"]{color:var(--ink);background:var(--glass-2)}
+  .composer input{flex:1;background:transparent;border:0;outline:0;color:var(--ink);font-size:14.5px;min-width:40px}
+  .composer input::placeholder{color:var(--muted)}
+  .send{width:40px;height:40px;border-radius:12px;border:0;color:#04121f;font-size:16px;
+    background:linear-gradient(135deg,#8ec2ff,#6aa8ff);box-shadow:0 6px 16px -6px rgba(106,168,255,.8);
+    display:grid;place-items:center;transition:transform .12s,filter .2s}
+  .send:hover{filter:brightness(1.06)}.send:active{transform:scale(.94)}
+
+  /* ---- drawers ---- */
+  .scrim{position:fixed;inset:0;z-index:40;background:rgba(2,4,8,.5);opacity:0;pointer-events:none;transition:opacity .3s}
+  body.ui-open .scrim{opacity:1;pointer-events:auto}
+  .drawer{position:fixed;top:0;right:0;bottom:0;z-index:45;width:min(380px,92vw);transform:translateX(105%);
+    transition:transform .32s cubic-bezier(.22,.8,.24,1);background:linear-gradient(180deg,rgba(12,15,23,.96),rgba(8,10,16,.96));
+    border-left:1px solid var(--line);box-shadow:-30px 0 80px -30px rgba(0,0,0,.8);
+    backdrop-filter:blur(24px);-webkit-backdrop-filter:blur(24px);display:flex;flex-direction:column;
+    padding:18px;gap:14px;overflow:hidden}
+  .drawer.open{transform:none}
+  .drawer .dhead{display:flex;align-items:center;gap:10px;flex:0 0 auto}
+  .drawer .dhead h2{margin:0;font-size:13px;text-transform:uppercase;letter-spacing:.1em;color:var(--muted)}
+  .drawer .dhead .spacer{flex:1}
+  .drawer-body{flex:1;min-height:0;overflow:auto;display:flex;flex-direction:column;gap:14px;padding-right:2px}
+
+  /* chat */
+  .chat{display:flex;flex-direction:column;gap:12px}
+  .chat .empty{margin:auto;color:var(--muted);text-align:center;font-size:13px;opacity:.8;padding:30px 10px}
+  .row{display:flex;gap:9px;align-items:flex-end;animation:pop .28s cubic-bezier(.2,.8,.2,1)}
+  .row.you{flex-direction:row-reverse}
+  @keyframes pop{from{opacity:0;transform:translateY(8px)}}
+  .av{width:24px;height:24px;border-radius:50%;flex:0 0 auto;display:grid;place-items:center;font-size:11px;font-weight:600}
+  .av.a{background:conic-gradient(from 210deg,#8f7bff,#f0abfc,#6aa8ff,#8f7bff);color:#0b0620}
+  .av.u{background:linear-gradient(135deg,#3d6fd6,#5a8ff0);color:#fff}
+  .bub{max-width:80%;padding:9px 13px;border-radius:15px;font-size:14px;line-height:1.5;word-wrap:break-word}
+  .you .bub{background:linear-gradient(135deg,#3d6fd6,#5a8ff0);color:#fff;border-bottom-right-radius:5px}
+  .aria .bub{background:var(--glass-2);border:1px solid var(--line);border-bottom-left-radius:5px}
+  .row.typing .bub{display:flex;gap:5px;align-items:center;padding:13px}
+  .row.typing i{width:6px;height:6px;border-radius:50%;background:var(--ink-2);opacity:.6;animation:blink 1.2s infinite}
+  .row.typing i:nth-child(2){animation-delay:.2s}.row.typing i:nth-child(3){animation-delay:.4s}
+  @keyframes blink{0%,60%,100%{opacity:.25;transform:translateY(0)}30%{opacity:1;transform:translateY(-3px)}}
+
+  /* settings tiles + controls */
+  .tiles{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+  .tile{background:var(--glass);border:1px solid var(--line);border-radius:13px;padding:11px 12px;overflow:hidden}
+  .tile .lbl{font-size:11px;color:var(--muted);display:flex;align-items:center;gap:6px}
+  .tile .val{font-size:20px;font-weight:600;letter-spacing:-.02em;margin-top:4px;line-height:1.1}
+  .tile .val small{font-size:12px;font-weight:500;color:var(--ink-2)}
+  .tile .foot{font-size:11px;color:var(--muted);margin-top:3px}
+  .bars{display:flex;align-items:flex-end;gap:3px;height:18px;margin-top:6px}
+  .bars i{width:5px;border-radius:2px;background:var(--line-strong)}.bars i.on{background:var(--sig,#22c55e)}
+  .bars i:nth-child(1){height:35%}.bars i:nth-child(2){height:55%}.bars i:nth-child(3){height:78%}.bars i:nth-child(4){height:100%}
+  .spark{margin-top:6px;width:100%;height:24px;display:block}
+  .grp{display:flex;flex-direction:column;gap:8px}.grp>span{font-size:12px;color:var(--ink-2)}
+  .slider{display:flex;align-items:center;gap:10px}
+  .slider input[type=range]{flex:1;-webkit-appearance:none;height:6px;border-radius:6px;
+    background:linear-gradient(90deg,var(--accent) var(--p,70%),var(--line) var(--p,70%));outline:0}
+  .slider input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;width:16px;height:16px;border-radius:50%;
+    background:#fff;box-shadow:0 2px 8px rgba(0,0,0,.5);cursor:pointer}
+  .slider .num{width:38px;text-align:right;font-variant-numeric:tabular-nums;color:var(--ink-2);font-size:13px}
+  .row-btns{display:flex;gap:8px;flex-wrap:wrap}
+  .btn{border:1px solid var(--line);background:var(--glass);color:var(--ink);border-radius:10px;padding:8px 12px;font-size:13px;transition:.16s}
+  .btn:hover{border-color:var(--line-strong);background:var(--glass-2)}
+  .btn.music{background:linear-gradient(135deg,rgba(167,139,250,.25),rgba(106,168,255,.2));border-color:rgba(167,139,250,.4)}
+  .btn.wide{width:100%;justify-content:center;display:flex}
+  .sect-label{font-size:11px;text-transform:uppercase;letter-spacing:.1em;color:var(--muted);margin:2px 0 -4px}
+
+  /* ---- device picker / boot ---- */
+  #picker{position:fixed;inset:0;z-index:60;display:flex;align-items:center;justify-content:center;padding:24px;
+    background:radial-gradient(120% 90% at 50% 40%,rgba(10,14,24,.6),rgba(4,6,11,.85));
+    backdrop-filter:blur(6px);-webkit-backdrop-filter:blur(6px);transition:opacity .4s}
+  #picker.hidden{opacity:0;pointer-events:none}
+  .pk-card{width:min(440px,94vw);text-align:center;animation:pop .4s ease}
+  .pk-card h2{margin:0 0 4px;font-size:22px;letter-spacing:-.02em;font-weight:600}
+  .pk-card p{margin:0 0 22px;color:var(--muted);font-size:13.5px}
+  #devlist{display:flex;flex-direction:column;gap:10px;margin-bottom:20px;text-align:left}
+  .dev{display:flex;align-items:center;gap:13px;padding:13px 15px;border:1px solid var(--line);border-radius:14px;
+    background:var(--glass);cursor:pointer;transition:.16s;backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px)}
+  .dev:hover{border-color:var(--line-strong)}
+  .dev.sel{border-color:var(--accent);background:rgba(106,168,255,.12);box-shadow:0 0 0 1px var(--accent) inset}
+  .dev.disabled{opacity:.5;cursor:not-allowed}
+  .dev-ic{width:40px;height:40px;border-radius:11px;background:var(--glass-2);display:grid;place-items:center;font-size:18px;flex:0 0 auto}
+  .dev-main{flex:1;min-width:0}.dev-name{font-size:14.5px;font-weight:600}
+  .dev-addr{font-size:12px;color:var(--muted);font-family:ui-monospace,Menlo,monospace;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .dev-st{font-size:12px;color:var(--muted);display:flex;align-items:center;gap:6px;flex:0 0 auto}
+  .dev-st .dot{width:7px;height:7px;border-radius:50%;background:var(--good);box-shadow:0 0 8px rgba(34,197,94,.8)}
+  .dev.off .dev-st{color:var(--muted)}.dev.off .dev-st .dot{background:var(--muted);box-shadow:none}
+  .pk-connect{width:100%;padding:15px;border-radius:14px;border:0;color:#04121f;font-size:15.5px;font-weight:650;
+    background:linear-gradient(135deg,#8ec2ff,#6aa8ff);box-shadow:0 12px 30px -10px rgba(106,168,255,.7);transition:.15s}
+  .pk-connect:hover{filter:brightness(1.05)}.pk-connect:active{transform:scale(.98)}
+  .pk-connect:disabled{opacity:.45;cursor:not-allowed;filter:grayscale(.3)}
+  .pk-foot{margin-top:14px;font-size:11.5px;color:var(--muted)}
+  .pk-foot a{color:var(--accent);cursor:pointer;text-decoration:none}
+
+  /* ---- toasts ---- */
+  #toasts{position:fixed;bottom:18px;left:50%;transform:translateX(-50%);z-index:70;display:flex;flex-direction:column;gap:8px;align-items:center;pointer-events:none}
+  .toast{background:rgba(20,10,10,.92);border:1px solid var(--critical);color:#ffd9d9;padding:9px 15px;border-radius:11px;
+    font-size:13px;box-shadow:var(--shadow);animation:pop .3s ease;max-width:90vw;
+    backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px)}
+  /* ---- now-playing card: compact glassy pill, draggable, cover-only-if-present ---- */
+  .nowcard{position:fixed;top:16px;left:50%;transform:translateX(-50%);z-index:30;
+    display:flex;gap:11px;align-items:center;padding:8px 11px;border-radius:16px;
+    width:max-content;max-width:min(360px,92vw);overflow:hidden;user-select:none;-webkit-user-select:none;
+    background:linear-gradient(180deg,rgba(34,40,58,.72),rgba(12,16,24,.80));
+    backdrop-filter:blur(22px) saturate(1.4);-webkit-backdrop-filter:blur(22px) saturate(1.4);
+    border:1px solid rgba(255,255,255,.12);
+    box-shadow:0 18px 50px -14px rgba(0,0,0,.65), inset 0 1px 0 rgba(255,255,255,.10)}
+  .nowcard[hidden]{display:none}
+  .nowcard::after{content:"";position:absolute;left:0;bottom:0;height:2px;width:var(--np,0%);
+    background:linear-gradient(90deg,#7cc0ff,#b79bff);box-shadow:0 0 8px rgba(150,170,255,.75);
+    transition:width .25s linear;border-radius:0 2px 2px 0}
+  .nowcard .npArt{width:40px;height:40px;border-radius:10px;flex:none;background:center/cover no-repeat;
+    box-shadow:0 4px 14px rgba(0,0,0,.5),inset 0 0 0 1px rgba(255,255,255,.08)}
+  .nowcard .npArt[hidden]{display:none}
+  .nowcard .npMain{min-width:0;max-width:150px;line-height:1.25}
+  .nowcard .npTitle{font-weight:600;font-size:12.5px;letter-spacing:-.01em;color:var(--ink);
+    white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .nowcard .npSub{font-size:10.5px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-top:1px}
+  .nowcard .npBtns{display:flex;align-items:center;gap:4px;margin-left:2px}
+  .nowcard .npb{display:grid;place-items:center;width:28px;height:28px;border-radius:50%;padding:0;
+    border:1px solid rgba(255,255,255,.10);background:rgba(255,255,255,.06);color:var(--ink);
+    font-size:11.5px;line-height:1;cursor:pointer;transition:transform .14s,background .14s,box-shadow .14s}
+  .nowcard .npb:hover{background:rgba(255,255,255,.17);border-color:rgba(255,255,255,.28);transform:translateY(-1px)}
+  .nowcard .npb:active{transform:scale(.92)}
+  .nowcard .npb.main{width:34px;height:34px;font-size:12.5px;color:#0a0d16;border-color:transparent;
+    background:linear-gradient(180deg,#c3d7ff,#8bb0ff);box-shadow:0 5px 16px -3px rgba(120,150,255,.7)}
+  .nowcard .npb.main:hover{background:linear-gradient(180deg,#d6e4ff,#9dc0ff);transform:translateY(-1px)}
+  .nowcard .npb.mini{width:24px;height:24px;font-size:10px;background:rgba(255,255,255,.05);color:rgba(255,255,255,.7)}
+  .nowcard .npb.mini.on{background:rgba(150,120,255,.45);border-color:rgba(175,145,255,.8);color:#fff;
+    box-shadow:0 0 12px rgba(150,120,255,.55)}
+  .nowcard .npsep{width:1px;height:16px;background:rgba(255,255,255,.13);margin:0 2px;flex:none}
+  .nowcard .npmin{font-size:13px}
+  /* smooth morph between shapes/positions — but never lag the live drag */
+  .nowcard{transition:width .3s cubic-bezier(.22,1,.36,1),height .3s cubic-bezier(.22,1,.36,1),
+    left .32s cubic-bezier(.22,1,.36,1),top .32s cubic-bezier(.22,1,.36,1),
+    transform .32s cubic-bezier(.22,1,.36,1),padding .22s ease,border-radius .22s ease}
+  .nowcard.dragging{transition:none}
+  /* docked on the left/right edge -> stand up into a slim vertical remote */
+  .nowcard[data-dock="left"],.nowcard[data-dock="right"]{flex-direction:column;gap:8px;padding:10px 8px;max-width:none}
+  .nowcard[data-dock="left"] .npMain,.nowcard[data-dock="right"] .npMain{display:none}
+  .nowcard[data-dock="left"] .npBtns,.nowcard[data-dock="right"] .npBtns{flex-direction:column;margin:0;gap:5px}
+  .nowcard[data-dock="left"] .npsep,.nowcard[data-dock="right"] .npsep{width:16px;height:1px;margin:2px 0}
+  .nowcard[data-dock="left"]::after{top:0;left:0;bottom:auto;width:2px;height:var(--np,0%);transition:height .25s linear}
+  .nowcard[data-dock="right"]::after{top:0;right:0;left:auto;bottom:auto;width:2px;height:var(--np,0%);transition:height .25s linear}
+  /* library browser popover */
+  .liblist{position:fixed;top:64px;left:50%;transform:translateX(-50%);z-index:31;width:min(360px,92vw);
+    max-height:min(56vh,460px);display:flex;flex-direction:column;overflow:hidden;border-radius:16px;
+    background:linear-gradient(180deg,rgba(30,36,52,.86),rgba(10,13,20,.9));
+    backdrop-filter:blur(24px) saturate(1.4);-webkit-backdrop-filter:blur(24px) saturate(1.4);
+    border:1px solid rgba(255,255,255,.13);box-shadow:0 24px 60px -16px rgba(0,0,0,.7)}
+  .liblist[hidden]{display:none}
+  .liblist .libhead{display:flex;gap:8px;align-items:center;padding:10px 10px 6px}
+  .liblist .libhead input{flex:1;background:rgba(255,255,255,.06);border:1px solid rgba(255,255,255,.1);
+    border-radius:10px;padding:8px 11px;color:var(--ink);font:inherit;font-size:12.5px;outline:none}
+  .liblist .libhead input:focus{border-color:rgba(140,170,255,.6)}
+  .liblist .libactions{display:flex;gap:8px;padding:0 10px 8px}
+  .liblist .libactions button{flex:1;border:1px solid rgba(255,255,255,.12);background:rgba(255,255,255,.06);
+    color:var(--ink);border-radius:10px;padding:8px;font-size:12px;cursor:pointer;transition:.15s}
+  .liblist .libactions button:hover{background:rgba(150,120,255,.28);border-color:rgba(170,140,255,.6)}
+  .liblist .librows{overflow-y:auto;padding:4px 6px 8px}
+  .liblist .librow{display:flex;gap:9px;align-items:center;width:100%;text-align:left;border:0;background:transparent;
+    color:var(--ink);padding:9px 10px;border-radius:9px;font:inherit;font-size:12.5px;cursor:pointer;transition:.12s}
+  .liblist .librow:hover{background:rgba(255,255,255,.09)}
+  .liblist .librow .li{color:#8ab4ff;font-size:11px}
+  .liblist .librow .lt{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .liblist .libempty{padding:16px;text-align:center;color:var(--muted);font-size:12px}
+  /* minimized -> tiny bubble: cover-or-nothing + play/pause + expand */
+  .nowcard[data-min="1"]{max-width:none;padding:6px;gap:6px}
+  .nowcard[data-min="1"] .npMain,
+  .nowcard[data-min="1"] .npb:not(.main):not(.npmin),
+  .nowcard[data-min="1"] .npsep{display:none}
+</style>
+</head>
+<body>
+<div class="bg"></div>
+<div class="aurora" id="aurora"></div>
+<canvas id="scene"></canvas>
+<canvas id="viz" hidden></canvas>
+<div class="vign"></div>
+<div id="hit" aria-label="Tap to talk"></div>
+
+<!-- ============ TOP CHROME ============ -->
+<header class="topbar chrome">
+  <div class="mark"><span class="glyph"></span><div><h1>ARIA</h1><div class="sub" id="hdrSub">voice device</div></div></div>
+  <div class="spacer"></div>
+  <span class="chip"><span class="live" id="live"></span><span id="connlabel">connecting</span></span>
+  <span class="chip click" id="ipchip" title="Click to copy IP">◉ <span id="ipval">—</span></span>
+  <button class="iconbtn" title="Transcript" onclick="openDrawer('chat')">💬</button>
+  <button class="iconbtn" title="Device & controls" onclick="openDrawer('cfg')">⚙</button>
+  <button class="iconbtn warn" title="Disconnect" onclick="disconnectDevice()">⏻</button>
+</header>
+
+<!-- ============ LIVE CAPTIONS (status pill hugs orb · subtitle sits low) ============ -->
+<div class="cap" id="cap"><i class="dot"></i><b>Waking up<span class="dots"></span></b></div>
+<div class="speech" id="speech"></div>
+
+<!-- ============ CALL BAR ============ -->
+<div class="callbar chrome" id="callbar" hidden>
+  <button class="endcall" onclick="endCall()"><span>■</span> End call</button>
+</div>
+
+<!-- ============ NOW PLAYING ============ -->
+<div class="nowcard" id="nowcard" hidden>
+  <div class="npArt" id="npArt" hidden></div>
+  <div class="npMain">
+    <div class="npTitle" id="npTitle">—</div>
+    <div class="npSub" id="npSub"></div>
+  </div>
+  <div class="npBtns">
+    <button class="npb mini" id="npLib" onclick="toggleLib()" title="Browse your music">☰</button>
+    <button class="npb" onclick="music('previous')" title="Previous">⏮</button>
+    <button class="npb main" id="npPause" onclick="musicPause()" title="Pause / resume">❚❚</button>
+    <button class="npb" onclick="music('next')" title="Next">⏭</button>
+    <span class="npsep"></span>
+    <button class="npb mini" onclick="music('stop')" title="Stop">◼</button>
+    <button class="npb mini" id="npShuf" onclick="music('shuffle')" title="Shuffle">🔀</button>
+    <button class="npb mini" id="npRepeat" onclick="music('repeat')" title="Continuous play">🔁</button>
+    <button class="npb mini npmin" id="npMin" onclick="toggleMin()" title="Minimize / expand">–</button>
+  </div>
+</div>
+<div class="liblist" id="liblist" hidden>
+  <div class="libhead">
+    <input id="libFilter" placeholder="Search your music…" autocomplete="off" oninput="renderLib()">
+    <button class="npb mini" onclick="toggleLib(false)" title="Close">✕</button>
+  </div>
+  <div class="libactions">
+    <button onclick="playAll(false)">▶ Play all</button>
+    <button onclick="playAll(true)">🔀 Shuffle all</button>
+  </div>
+  <div class="librows" id="librows"></div>
+</div>
+
+<!-- ============ BOTTOM DOCK ============ -->
+<div class="dock chrome" id="dock">
+  <span class="hint">Tap the orb for one turn · hold for a call · <kbd>Space</kbd> too</span>
+  <button class="iconbtn" title="Type a message" onclick="toggleType()">⌨</button>
+</div>
+
+<!-- ============ COMPOSER (hidden until toggled) ============ -->
+<div class="composer-wrap" id="composerWrap" hidden>
+  <div class="composer">
+    <span class="mode" id="mode"><button data-m="ask" aria-pressed="true">Ask</button><button data-m="say">Speak</button></span>
+    <input id="composerInput" placeholder="Ask Claude anything…" autocomplete="off"
+           onkeydown="if(event.key==='Enter')sendComposer();if(event.key==='Escape')toggleType(false)">
+    <button class="send" onclick="sendComposer()" title="Send">↑</button>
+  </div>
+</div>
+
+<!-- ============ DRAWERS ============ -->
+<div class="scrim" id="scrim" onclick="closeDrawers()"></div>
+
+<aside class="drawer" id="drawerChat">
+  <div class="dhead"><h2>💬 Transcript</h2><div class="spacer"></div>
+    <button class="iconbtn" title="Clear" onclick="clearMem()">🗑</button>
+    <button class="iconbtn" title="Close" onclick="closeDrawers()">✕</button></div>
+  <div class="drawer-body"><div class="chat" id="convo"><div class="empty" id="empty">✦ Tap the orb and say hello — your conversation appears here.</div></div></div>
+</aside>
+
+<aside class="drawer" id="drawerCfg">
+  <div class="dhead"><h2>⚙ Device</h2><div class="spacer"></div>
+    <button class="iconbtn" title="Refresh" onclick="refreshAll()">⟳</button>
+    <button class="iconbtn" title="Close" onclick="closeDrawers()">✕</button></div>
+  <div class="drawer-body">
+    <div class="tiles">
+      <div class="tile"><div class="lbl">📶 Signal</div><div class="val" id="t_rssi">—</div>
+        <div class="bars" id="t_bars"><i></i><i></i><i></i><i></i></div></div>
+      <div class="tile"><div class="lbl">🧠 Free RAM</div><div class="val" id="t_mem">—</div>
+        <svg class="spark" id="sp_mem" viewBox="0 0 120 24" preserveAspectRatio="none"></svg></div>
+      <div class="tile"><div class="lbl">⏱ Uptime</div><div class="val" id="t_up">—</div><div class="foot">since boot</div></div>
+      <div class="tile"><div class="lbl">🕰 Clock</div><div class="val" id="t_rtc" style="font-size:18px">—</div><div class="foot" id="t_rtcd">on-board RTC</div></div>
+      <div class="tile" style="grid-column:1/-1"><div class="lbl">🔌 I²C devices</div>
+        <div class="val" id="t_scan" style="font-size:14px;font-weight:500;color:var(--ink-2);font-family:ui-monospace,Menlo,monospace">—</div></div>
+    </div>
+    <div class="sect-label">Controls</div>
+    <div class="grp"><span>Speaker volume</span>
+      <div class="slider"><input type="range" id="vol" min="0" max="100" value="70" oninput="sliderFill(this)" onchange="post('/api/vol',{v:+this.value})"><span class="num" id="voln">70</span></div></div>
+    <div class="grp"><span>Microphone gain</span>
+      <div class="slider"><input type="range" id="gain" min="0" max="14" value="12" oninput="sliderFill(this)" onchange="post('/api/gain',{g:+this.value})"><span class="num" id="gainn">12</span></div></div>
+    <div class="row-btns">
+      <button class="btn music" onclick="pickAudio()">♪ Play a file</button>
+      <button class="btn" onclick="post('/api/tone',{freq:880,ms:400})">🔔 Beep</button>
+      <button class="btn" onclick="scan()">🔍 Scan</button>
+    </div>
+    <input type="file" id="audioFile" accept="audio/*" style="display:none" onchange="uploadAudio(this)">
+    <div class="sect-label">Device</div>
+    <button class="btn wide" onclick="showPicker()">🔀 Switch device</button>
+    <button class="btn wide" onclick="disconnectDevice()">⏻ Disconnect</button>
+    <div class="foot" style="font-size:11px;color:var(--muted)">The orb glows a cool rainbow when idle and flows with the sound while anyone talks.</div>
+  </div>
+</aside>
+
+<!-- ============ DEVICE PICKER / BOOT ============ -->
+<div id="picker">
+  <div class="pk-card">
+    <h2>Choose your device</h2>
+    <p>Pick the Aria device to connect to.</p>
+    <div id="devlist"></div>
+    <button class="pk-connect" id="pkConnect" onclick="doConnect()" disabled>Connect</button>
+    <div class="pk-foot"><a onclick="loadDevices()">↻ Rescan devices</a></div>
+  </div>
+</div>
+
+<div id="toasts"></div>
+
+<script>
+"use strict";
+const $=id=>document.getElementById(id);
+const esc=s=>(s||'').replace(/[&<>]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));
+let currentState='', composerMode='ask', busy=false;   // '' so the first setState('idle') always initialises the pill
+let devices=[], selected=null;
+const memHistory=[];
+const CAP={
+  idle:['Ready','Tap the orb or press Space to talk.'],
+  listening:['Listening','Speak now — I stop when you pause.'],
+  thinking:['Thinking','Working out a good answer.'],
+  tool:['Using tools','Looking that up for you…'],
+  speaking:['Speaking','Watch the orb move with the sound.'],
+  connecting:['Connecting','Reaching your device.'],
+  ready:['Ready','Tap the orb to talk.'],
+  success:['Done','Ready when you are.'],
+  error:['Hmm','Something went wrong — try again.'],
+  disconnecting:['Goodbye','Disconnecting from the device.'],
+  music:['Playing music',''],
+};
+
+async function post(url,body){try{
+  const r=await fetch(url,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body||{})});
+  if(!r.ok) throw new Error('HTTP '+r.status); return await r.json();
+}catch(e){ toast(e.message); }}
+async function getj(url){ const r=await fetch(url); return await r.json(); }
+
+/* ---------- device picker ---------- */
+async function loadDevices(){
+  $('devlist').innerHTML='<div class="empty" style="padding:10px;color:var(--muted)">Scanning…</div>';
+  try{ const d=await getj('/api/devices'); devices=d.devices||[];
+    const saved=localStorage.getItem('deviceId');
+    selected = devices.find(x=>x.id===saved&&x.kind==='wifi')
+            || devices.find(x=>x.default&&x.online)
+            || devices.find(x=>x.kind==='wifi'&&x.online)
+            || devices.find(x=>x.kind==='wifi') || null;
+    renderDevices();
+  }catch(e){ $('devlist').innerHTML='<div class="empty" style="color:#ff9a9a">Could not reach the dashboard server.</div>'; }
+}
+function renderDevices(){
+  const list=$('devlist'); list.innerHTML='';
+  devices.forEach(d=>{
+    const el=document.createElement('div');
+    el.className='dev'+(d===selected?' sel':'')+(d.online?'':' off')+(d.kind==='usb'?' disabled':'');
+    el.innerHTML='<div class="dev-ic">'+(d.kind==='wifi'?'📡':'🔌')+'</div>'
+      +'<div class="dev-main"><div class="dev-name">'+esc(d.name)+'</div><div class="dev-addr">'+esc(d.addr)+'</div></div>'
+      +'<div class="dev-st"><span class="dot"></span>'+(d.online?'online':'offline')+'</div>';
+    if(d.kind==='usb'){ el.title='USB is for flashing/serial — the dashboard talks to the board over WiFi.'; }
+    else el.onclick=()=>{ selected=d; localStorage.setItem('deviceId',d.id); renderDevices(); };
+    list.appendChild(el);
+  });
+  const ok = selected && selected.kind==='wifi' && selected.online;
+  $('pkConnect').disabled=!ok;
+  $('pkConnect').textContent = ok ? 'Connect' : (selected&&!selected.online ? 'Device offline' : 'Select a device');
+}
+function doConnect(){ startSession(); }
+function startSession(){
+  if(!selected||selected.kind!=='wifi') return;
+  $('picker').classList.add('hidden');
+  document.body.classList.add('ready');
+  $('hdrSub').textContent=selected.addr;
+  post('/api/select',{ip:selected.ip,port:selected.port});
+  if(!sessionStorage.getItem('greeted')){ post('/api/connect'); sessionStorage.setItem('greeted','1'); }  // greet once per session
+  refreshAll(); poke(); sizeAll(); showPlayer();
+}
+function showPicker(){ inCall=false; setCallUI(false); closeDrawers(); $('picker').classList.remove('hidden'); loadDevices(); }
+function disconnectDevice(){ if(inCall){inCall=false;setCallUI(false);} closeDrawers(); sessionStorage.removeItem('greeted');
+  post('/api/disconnect'); setTimeout(showPicker,350); }
+
+/* ---------- orb interaction (mirrors the device K2): TAP = one turn · HOLD = call ---------- */
+let inCall=false;
+function orbReady(){ return document.body.classList.contains('ready') && $('picker').classList.contains('hidden'); }
+function singleTurn(){                                  // quick tap / Space: one listen → reply → Ready
+  if(!orbReady()) return;
+  if(currentState==='listening'){ post('/api/stop_listening',{}); return; }  // already listening → tap sends the turn now
+  if(inCall) return;                                   // in a call & not listening (thinking/speaking) → ignore the tap
+  if(currentState!=='idle'&&currentState!=='ready') return;  // a turn is already running → don't double-fire
+  post('/api/converse',{});                            // fire-and-forget; states arrive over WS
+}
+function startCall(){                                   // press-and-hold: continuous hands-free call
+  if(!orbReady()||inCall) return;
+  post('/api/call/start',{}); inCall=true; setCallUI(true);
+}
+function endCall(){ post('/api/call/end',{}); inCall=false; setCallUI(false); }
+/* hold detection */
+let _holdTimer=null, _held=false; const HOLD_MS=550;
+function orbDown(){ if(!orbReady()) return; _held=false; clearTimeout(_holdTimer);
+  _holdTimer=setTimeout(()=>{ _held=true; startCall(); }, HOLD_MS); }        // held long enough → call
+function orbUp(){ if(_holdTimer){ clearTimeout(_holdTimer); _holdTimer=null; }
+  if(_held){ _held=false; return; }                    // the hold already started a call
+  singleTurn(); }                                      // otherwise it was a quick tap
+function orbCancel(){ if(_holdTimer){ clearTimeout(_holdTimer); _holdTimer=null; } _held=false; }
+function setCallUI(on){
+  $('callbar').hidden=!on;
+  document.body.classList.toggle('incall',on);
+  $('composerInput').disabled=on;
+  if(on){ toggleType(false); setState('listening'); }
+  // Call ended: always return the orb + caption pill to rest. The old guard
+  // (only re-set idle if already idle) left the pill stuck on "Listening"/"Speaking"
+  // when you hung up mid-turn. The server also emits state=idle to confirm/resync.
+  else if(!PREVIEW) setState('idle');
+}
+function sendComposer(){ const el=$('composerInput'),t=el.value.trim(); if(!t)return;
+  post(composerMode==='ask'?'/api/ask':'/api/say',{text:t}); el.value=''; el.focus(); }
+function clearMem(){ post('/api/reset_memory',{}); $('convo').innerHTML='<div class="empty" id="empty">✦ Chat cleared.</div>'; }
+async function scan(){ const s=await getj('/api/board/scan');
+  $('t_scan').textContent = (s&&s.busy) ? '⏸ paused — playing music' : (Array.isArray(s)?s.join('  '):(s.raw||JSON.stringify(s))); }
+function pickAudio(){ $('audioFile').click(); }
+async function uploadAudio(input){ const f=input.files[0]; if(!f)return; input.value='';
+  const ext=(f.name.split('.').pop()||'bin').toLowerCase(); toast('Playing '+f.name+'…',true);
+  try{ const r=await fetch('/api/play_audio?ext='+encodeURIComponent(ext)+'&name='+encodeURIComponent(f.name),
+    {method:'POST',headers:{'Content-Type':'application/octet-stream'},body:await f.arrayBuffer()});
+    if(!r.ok) throw new Error('HTTP '+r.status);
+  }catch(e){ toast('Play failed: '+e.message); } }
+
+/* ---------- drawers / composer / chrome reveal ---------- */
+function openDrawer(which){
+  closeDrawers(true);
+  $(which==='chat'?'drawerChat':'drawerCfg').classList.add('open');
+  document.body.classList.add('ui-open');
+}
+function closeDrawers(keepOpenClass){
+  $('drawerChat').classList.remove('open'); $('drawerCfg').classList.remove('open');
+  if(!keepOpenClass) document.body.classList.remove('ui-open');
+}
+function toggleType(force){
+  const w=$('composerWrap'); const show = force===undefined ? w.hidden : force;
+  w.hidden=!show;
+  if(show){ document.body.classList.add('ui-open'); $('composerInput').focus(); }
+  else { if(!$('drawerChat').classList.contains('open')&&!$('drawerCfg').classList.contains('open')) document.body.classList.remove('ui-open'); }
+}
+let hideTimer;
+function poke(){ document.body.classList.add('active'); clearTimeout(hideTimer);
+  hideTimer=setTimeout(()=>document.body.classList.remove('active'),3600); }
+document.addEventListener('mousemove',poke); document.addEventListener('touchstart',poke,{passive:true});
+document.addEventListener('keydown',poke);
+document.addEventListener('mousemove',e=>{ mx=(e.clientX/innerWidth)*2-1; my=(e.clientY/innerHeight)*2-1; },{passive:true});
+
+$('mode').addEventListener('click',e=>{const b=e.target.closest('button');if(!b)return;
+  composerMode=b.dataset.m;[...$('mode').children].forEach(x=>x.setAttribute('aria-pressed',x===b));
+  $('composerInput').placeholder=composerMode==='ask'?'Ask Claude anything…':'Type text for Aria to say aloud…';});
+function sliderFill(el){ el.style.setProperty('--p',(el.value-el.min)/(el.max-el.min)*100+'%'); $(el.id==='vol'?'voln':'gainn').textContent=el.value; }
+$('ipchip').onclick=()=>{const ip=$('ipval').textContent;if(ip&&ip!=='—'){navigator.clipboard?.writeText(ip);toast('Copied '+ip,true);}};
+$('hit').addEventListener('pointerdown',orbDown);
+$('hit').addEventListener('pointerup',orbUp);
+$('hit').addEventListener('pointercancel',orbCancel);
+// keyboard: tap Space = one turn; hold Space = call (ignore auto-repeat while held)
+document.addEventListener('keydown',e=>{
+  if(e.code==='Space'&&!e.repeat&&document.body.classList.contains('ready')&&!/^(INPUT|TEXTAREA)$/.test(document.activeElement.tagName)){e.preventDefault();orbDown();}
+});
+document.addEventListener('keyup',e=>{ if(e.code==='Space') orbUp(); });
+
+/* ---------- state / captions ---------- */
+function setState(s){
+  if(s===currentState) return;      // heartbeat re-asserts the same state -> nothing to redraw (no flicker)
+  currentState=s; $('cap').dataset.state=s;
+  const [cap]=CAP[s]||[s]; const anim=(s==='listening'||s==='thinking'||s==='tool'||s==='speaking'||s==='connecting');
+  const capEl=$('cap');
+  // Surface EVERY state so the pill always says what the device is really doing —
+  // listening / thinking / using tools / speaking / connecting / playing music …;
+  // only true rest (idle) shows the calm "Ready".
+  const showCap=true;
+  const DOTC={idle:'#7fd6ff',connecting:'#22d3ee',listening:'#22c55e',thinking:'#f5a524',tool:'#f97316',speaking:'#a78bfa',music:'#a78bfa',ready:'#22c55e',success:'#34d399',error:'#ef4b4b',disconnecting:'#94a3b8'};
+  capEl.style.setProperty('--dot',DOTC[s]||'#8ab4ff');
+  capEl.classList.toggle('show',showCap);
+  capEl.innerHTML='<i class="dot"></i><b>'+esc(cap)+(anim?'<span class="dots"></span>':'')+'</b>';
+  if(s==='success'&&window.__orbBounce) window.__orbBounce();   // a happy little bounce
+  busy=(s!=='idle');
+  const map={idle:['rgba(80,140,255,.42)','rgba(150,110,255,.38)'],listening:['rgba(34,197,94,.4)','rgba(120,220,160,.34)'],
+    thinking:['rgba(245,165,36,.4)','rgba(255,210,120,.32)'],tool:['rgba(249,115,22,.42)','rgba(253,186,116,.34)'],
+    speaking:['rgba(167,139,250,.42)','rgba(240,171,252,.36)'],
+    music:['rgba(150,120,255,.4)','rgba(120,200,255,.34)'],
+    connecting:['rgba(34,211,238,.4)','rgba(120,220,240,.32)'],ready:['rgba(34,197,94,.38)','rgba(120,220,160,.32)'],
+    success:['rgba(34,197,94,.42)','rgba(160,240,190,.34)'],error:['rgba(239,75,75,.42)','rgba(255,150,150,.34)'],
+    disconnecting:['rgba(100,116,139,.4)','rgba(150,170,190,.3)']};
+  const [x,y]=map[s]||map.idle; $('aurora').style.setProperty('--auraA',x); $('aurora').style.setProperty('--auraB',y);
+  if(s==='thinking'||s==='tool') showTyping(); else hideTyping();
+}
+let speechTimer, speechSwap;
+function flashSpeech(text,who){ const el=$('speech');
+  clearTimeout(speechTimer); clearTimeout(speechSwap);
+  const hold = who==='you' ? 3200 : Math.min(11000, 3600 + text.length*45);   // your line is brief; replies linger by length
+  const show=()=>{
+    el.className='speech show'+(who==='you'?' you':'');
+    el.textContent=(who==='you'?'“'+text+'”':text);
+    speechTimer=setTimeout(()=>{ el.classList.remove('show');                 // fade out, then clear so nothing lingers over the orb
+      speechSwap=setTimeout(()=>{ if(!el.classList.contains('show')) el.textContent=''; }, 520); }, hold);
+  };
+  // crossfade: if a caption is already up (e.g. your line), fade it out before the reply swaps in
+  if(el.classList.contains('show') && el.textContent){ el.classList.remove('show'); speechSwap=setTimeout(show,200); }
+  else show();
+}
+let typingEl=null;
+function showTyping(){hideTyping();const e=$('empty');if(e)e.remove();
+  typingEl=document.createElement('div');typingEl.className='row aria typing';
+  typingEl.innerHTML='<div class="av a">A</div><div class="bub"><i></i><i></i><i></i></div>';
+  $('convo').appendChild(typingEl);scrollConvo();}
+function hideTyping(){if(typingEl){typingEl.remove();typingEl=null;}}
+function bubble(who,text,cls){const e=$('empty');if(e)e.remove();hideTyping();
+  const d=document.createElement('div');d.className='row '+cls;
+  d.innerHTML=cls==='you'?'<div class="av u">U</div>':'<div class="av a">A</div>';
+  const bub=document.createElement('div');bub.className='bub';d.appendChild(bub);
+  $('convo').appendChild(d);
+  if(cls==='aria'){ typeInto(bub,text); } else { bub.textContent=text; scrollConvo(); }}
+function typeInto(el,text){ let i=0; el.textContent='';
+  (function step(){ if(i<text.length){ i=Math.min(text.length,i+2); el.textContent=text.slice(0,i); scrollConvo(); setTimeout(step,14);} })(); }
+function scrollConvo(){const c=$('convo');c.scrollTop=c.scrollHeight;}
+
+/* ---------- telemetry ---------- */
+function updateSignal(rssi){ if(rssi==null){$('t_rssi').innerHTML='<small>offline</small>';[...$('t_bars').children].forEach(b=>b.classList.remove('on'));return;}
+  $('t_rssi').innerHTML=rssi+' <small>dBm</small>';
+  const q=Math.max(0,Math.min(100,Math.round(2*(rssi+100)))), on=q>=75?4:q>=50?3:q>=28?2:q>=8?1:0;
+  const color=rssi>=-60?'var(--good)':rssi>=-75?'var(--warning)':'var(--critical)';
+  [...$('t_bars').children].forEach((b,i)=>{b.classList.toggle('on',i<on);if(i<on)b.style.setProperty('--sig',color);else b.style.removeProperty('--sig');});}
+function fmtUptime(ms){let s=Math.floor(ms/1000);const d=(s/86400)|0;s%=86400;const h=(s/3600)|0;s%=3600;const m=(s/60)|0;
+  return d?d+'d '+h+'h':h?h+'h '+m+'m':m?m+'m '+(s%60)+'s':s+'s';}
+function sparkline(id,arr){const svg=$(id);if(arr.length<2){svg.innerHTML='';return;}
+  const w=120,h=24,pad=3,min=Math.min(...arr),max=Math.max(...arr),rng=(max-min)||1;
+  const pts=arr.map((v,i)=>(pad+i/(arr.length-1)*(w-2*pad)).toFixed(1)+','+(h-pad-(v-min)/rng*(h-2*pad)).toFixed(1));
+  const l=pts[pts.length-1].split(',');
+  svg.innerHTML='<polyline fill="none" stroke="#3987e5" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" points="'+pts.join(' ')+'"/><circle cx="'+l[0]+'" cy="'+l[1]+'" r="2.5" fill="#6aa8ff"/>';}
+let uptimeBase=0, uptimeAt=0;
+function setUptime(ms){ uptimeBase=ms; uptimeAt=performance.now(); $('t_up').textContent=fmtUptime(ms); }
+function applyStatus(s){
+  // self-heal: if the server says no call is active but our UI still shows one
+  // (a missed call=false event / device-side hang-up), clear it. Never turns a call ON.
+  if(s && s.call===false && inCall){ inCall=false; setCallUI(false); }
+  if(s && s.connected!==false && s.ip){
+    $('ipval').textContent=s.ip; updateSignal(s.rssi);
+    const mb=s.freemem/1048576;
+    $('t_mem').innerHTML=mb.toFixed(2)+' <small>MB</small>';
+    memHistory.push(mb); if(memHistory.length>16)memHistory.shift(); sparkline('sp_mem',memHistory);
+    if(s.uptime_ms!=null) setUptime(s.uptime_ms);
+  } else { updateSignal(null); $('ipval').textContent='unreachable'; uptimeAt=0; }
+}
+let clockBase=null, clockAt=0;
+function applyRtc(s){
+  if(!s||!s.time) return;
+  const m=/(\d{1,2}):(\d{2})(?::(\d{2}))?/.exec(s.time);
+  if(m){ clockBase=(+m[1])*3600+(+m[2])*60+(+(m[3]||0)); clockAt=performance.now(); tickClock(); }
+  else { clockBase=null; $('t_rtc').textContent=s.time; }
+  $('t_rtcd').textContent=s.date||'on-board RTC';
+}
+function tickClock(){ if(clockBase==null) return;
+  const p=n=>(n<10?'0':'')+n, t=Math.floor(clockBase+(performance.now()-clockAt)/1000)%86400;
+  $('t_rtc').textContent=p(t/3600|0)+':'+p(t/60%60|0)+':'+p(t%60|0); }
+setInterval(()=>{ if(uptimeAt) $('t_up').textContent=fmtUptime(uptimeBase+(performance.now()-uptimeAt)); tickClock(); },1000);
+async function refreshStatus(){ try{ applyStatus(await getj('/api/board/status')); }catch(e){ updateSignal(null); } }
+async function refreshRtc(){ try{ applyRtc(await getj('/api/board/rtc')); }catch(e){} }
+async function refreshAll(){await refreshStatus();await scan();await refreshRtc();}
+
+/* ---------- board command echoes (TONE/VOL/GAIN/LED) ---------- */
+function handleBoard(op,data){
+  if(op==='TONE'){ orbPulse(0.9); }
+  else if(op==='VOL'){ const v=parseInt(data,10); if(!isNaN(v)){ $('vol').value=v; sliderFill($('vol')); } }
+  else if(op==='GAIN'){ const g=parseInt(data,10); if(!isNaN(g)){ $('gain').value=g; sliderFill($('gain')); } }
+  /* LED echoes are cosmetic; mood events already drive orb colour */
+}
+
+/* ===================================================================
+   THE MODEL — a living orb. Real 3D (Three.js + bloom) with an
+   automatic 2D-canvas fallback if WebGL / the CDN is unavailable.
+   Both read the same globals: currentState, curLevel, moodRGB, inCall.
+   =================================================================== */
+let curLevel=0, lvlTarget=0, lvlEventAt=0, moodRGB=null, vizMode=null;
+function computeLevel(now){
+  let ambient = currentState==='listening'?0.11
+              : currentState==='thinking'?0.10+0.06*Math.sin(now/300)
+              : currentState==='speaking'?0.08
+              : currentState==='connecting'?0.09+0.05*Math.sin(now/260)
+              : currentState==='error'?0.13
+              : 0.05+0.02*Math.sin(now/900);
+  let target = (now-lvlEventAt<250) ? Math.min(0.98,Math.max(lvlTarget,ambient)) : ambient;
+  const k = target>curLevel ? 0.5 : 0.14;   // fast attack, slow release -> orb tracks each beat
+  curLevel += (target-curLevel)*k;
+  return curLevel;
+}
+function orbPulse(strength){ lvlTarget=Math.max(lvlTarget,strength||0.9); lvlEventAt=performance.now(); }
+function applyMood(rgb){
+  moodRGB = (Array.isArray(rgb) && rgb.length===3) ? rgb : null;
+  const root=document.documentElement.style;
+  if(moodRGB){ const [r,g,b]=moodRGB, lite=c=>Math.min(255,c+70);
+    root.setProperty('--c1','rgb('+r+','+g+','+b+')');
+    root.setProperty('--c2','rgb('+lite(r)+','+lite(g)+','+lite(b)+')');
+    root.setProperty('--glow','rgba('+r+','+g+','+b+',.6)');
+  } else { root.removeProperty('--c1'); root.removeProperty('--c2'); root.removeProperty('--glow'); }
+}
+
+/* per-state motion + colour recipe for the orb */
+// per-emotion recipe. amp/freq/speed/bloom = core energy · rot = spin · pS/pG/pR/pP =
+// particle swirl/gather/spread/pulse · sx/sy/sz = core squash-stretch (body language).
+const VIS={
+  idle:      {amp:.11,freq:1.00,speed:.18,bright:.92,bloom:.55,rot:.0012, pS:.08,pG:0,  pR:1.00,pP:0,   sx:1,   sy:1,   sz:1  },
+  listening: {amp:.18,freq:1.40,speed:.52,bright:1.02,bloom:.66,rot:.0018, pS:.35,pG:.10,pR:.95,pP:.05,  sx:.98, sy:1.05,sz:.98},
+  thinking:  {amp:.20,freq:2.10,speed:1.10,bright:1.00,bloom:.64,rot:.006,  pS:.9, pG:.5, pR:.9, pP:0,   sx:1.03,sy:.97,sz:1.03},
+  tool:      {amp:.22,freq:2.30,speed:1.35,bright:1.02,bloom:.68,rot:.008,  pS:1.0,pG:.6, pR:.88,pP:.05, sx:1.04,sy:.96,sz:1.04},
+  speaking:  {amp:.24,freq:1.65,speed:.72,bright:1.08,bloom:.76,rot:.0022, pS:.30,pG:0,  pR:1.05,pP:.45, sx:1,   sy:1,   sz:1  },
+  connecting:{amp:.15,freq:1.30,speed:.60,bright:1.00,bloom:.60,rot:.004,  pS:.55,pG:.35,pR:.85,pP:0,   sx:1,   sy:1,   sz:1  },
+  ready:     {amp:.15,freq:1.20,speed:.35,bright:1.00,bloom:.58,rot:.0014, pS:.12,pG:0,  pR:1.00,pP:0,   sx:1,   sy:1,   sz:1  },
+  success:   {amp:.22,freq:1.20,speed:.50,bright:1.12,bloom:.80,rot:.002,  pS:.40,pG:0,  pR:1.22,pP:.30, sx:1.04,sy:1.06,sz:1.04},
+  error:     {amp:.16,freq:1.70,speed:1.60,bright:.94,bloom:.50,rot:.001,  pS:.20,pG:0,  pR:1.10,pP:.10, sx:1.02,sy:.96,sz:1.02},
+  disconnecting:{amp:.06,freq:1.00,speed:.20,bright:.45,bloom:.30,rot:.0006,pS:.05,pG:0, pR:.60,pP:0,   sx:.9,  sy:.9,  sz:.9 },
+};
+let mx=0,my=0;   // cursor position (-1..1) for the aware parallax lean
+let PREVIEW=false;   // /v2?s=<state> preview: lock the state against live WS events
+const COL={
+  idle:['#4aa3ff','#7fd6ff'], listening:['#22c55e','#a7f3d0'], thinking:['#f5a524','#ffe08a'],
+  tool:['#f97316','#fdba74'],
+  speaking:['#a78bfa','#f0abfc'], connecting:['#22d3ee','#a5f3fc'], ready:['#22c55e','#a7f3d0'],
+  success:['#34d399','#bbf7d0'], error:['#e23b3b','#ff7a7a'], disconnecting:['#64748b','#94a3b8'],
+};
+
+async function init3D(){
+  if(!window.WebGLRenderingContext) throw new Error('no webgl');
+  const THREE = await import('three');
+  const {EffectComposer} = await import('three/addons/postprocessing/EffectComposer.js');
+  const {RenderPass}     = await import('three/addons/postprocessing/RenderPass.js');
+  const {UnrealBloomPass}= await import('three/addons/postprocessing/UnrealBloomPass.js');
+  const {OutputPass}     = await import('three/addons/postprocessing/OutputPass.js');
+
+  const canvas=$('scene');
+  const renderer=new THREE.WebGLRenderer({canvas,antialias:true,alpha:true,powerPreference:'high-performance'});
+  renderer.setClearColor(0x000000,0);
+  const scene=new THREE.Scene();
+  const camera=new THREE.PerspectiveCamera(42,1,0.1,100); camera.position.z=4.9;
+
+  const NOISE=`
+    vec3 mod289(vec3 x){return x-floor(x*(1.0/289.0))*289.0;}
+    vec4 mod289(vec4 x){return x-floor(x*(1.0/289.0))*289.0;}
+    vec4 permute(vec4 x){return mod289(((x*34.0)+1.0)*x);}
+    vec4 taylorInvSqrt(vec4 r){return 1.79284291400159-0.85373472095314*r;}
+    float snoise(vec3 v){
+      const vec2 C=vec2(1.0/6.0,1.0/3.0); const vec4 D=vec4(0.0,0.5,1.0,2.0);
+      vec3 i=floor(v+dot(v,C.yyy)); vec3 x0=v-i+dot(i,C.xxx);
+      vec3 g=step(x0.yzx,x0.xyz); vec3 l=1.0-g; vec3 i1=min(g.xyz,l.zxy); vec3 i2=max(g.xyz,l.zxy);
+      vec3 x1=x0-i1+C.xxx; vec3 x2=x0-i2+C.yyy; vec3 x3=x0-D.yyy;
+      i=mod289(i);
+      vec4 p=permute(permute(permute(i.z+vec4(0.0,i1.z,i2.z,1.0))+i.y+vec4(0.0,i1.y,i2.y,1.0))+i.x+vec4(0.0,i1.x,i2.x,1.0));
+      float n_=0.142857142857; vec3 ns=n_*D.wyz-D.xzx;
+      vec4 j=p-49.0*floor(p*ns.z*ns.z); vec4 x_=floor(j*ns.z); vec4 y_=floor(j-7.0*x_);
+      vec4 x=x_*ns.x+ns.yyyy; vec4 y=y_*ns.x+ns.yyyy; vec4 h=1.0-abs(x)-abs(y);
+      vec4 b0=vec4(x.xy,y.xy); vec4 b1=vec4(x.zw,y.zw);
+      vec4 s0=floor(b0)*2.0+1.0; vec4 s1=floor(b1)*2.0+1.0; vec4 sh=-step(h,vec4(0.0));
+      vec4 a0=b0.xzyw+s0.xzyw*sh.xxyy; vec4 a1=b1.xzyw+s1.xzyw*sh.zzww;
+      vec3 p0=vec3(a0.xy,h.x); vec3 p1=vec3(a0.zw,h.y); vec3 p2=vec3(a1.xy,h.z); vec3 p3=vec3(a1.zw,h.w);
+      vec4 norm=taylorInvSqrt(vec4(dot(p0,p0),dot(p1,p1),dot(p2,p2),dot(p3,p3)));
+      p0*=norm.x; p1*=norm.y; p2*=norm.z; p3*=norm.w;
+      vec4 m=max(0.6-vec4(dot(x0,x0),dot(x1,x1),dot(x2,x2),dot(x3,x3)),0.0); m=m*m;
+      return 42.0*dot(m*m,vec4(dot(p0,x0),dot(p1,x1),dot(p2,x2),dot(p3,x3)));
+    }`;
+
+  const uni={
+    uTime:{value:0}, uLevel:{value:0}, uAmp:{value:.15}, uFreq:{value:1.05}, uSpeed:{value:.2},
+    uError:{value:0}, uBright:{value:1.0}, uOpacity:{value:1.0},
+    uColorA:{value:new THREE.Color(COL.idle[0])}, uColorB:{value:new THREE.Color(COL.idle[1])},
+  };
+  const mat=new THREE.ShaderMaterial({
+    uniforms:uni, transparent:true,
+    vertexShader:NOISE+`
+      uniform float uTime,uLevel,uAmp,uFreq,uSpeed,uError;
+      varying float vDisp; varying vec3 vVN; varying vec3 vVP;
+      // radial displacement of a point on the unit sphere
+      float disp(vec3 sp){
+        float t=uTime*uSpeed;
+        float n =snoise(sp*uFreq + vec3(0.0,0.0,t));
+        float n2=snoise(sp*uFreq*2.3 + vec3(t*1.3,0.0,0.0))*0.5;
+        float d=(n+n2)*uAmp*(0.65 + uLevel*0.7);
+        d+=uError*snoise(sp*5.0 + vec3(t*3.0))*0.14;   // gentle concerned shudder, not spikes
+        return d;
+      }
+      void main(){
+        vec3 sp=normalize(position);
+        float d0=disp(sp);
+        vec3 p0=sp*(1.0+d0);
+        // recompute the normal from the displaced surface (finite differences)
+        // so bumps shade like real 3D relief instead of a faceted crystal
+        vec3 ref=abs(sp.y)<0.99?vec3(0.0,1.0,0.0):vec3(1.0,0.0,0.0);
+        vec3 t1=normalize(cross(sp,ref)); vec3 t2=cross(sp,t1);
+        float e=0.035;
+        vec3 sa=normalize(sp+t1*e); vec3 pa=sa*(1.0+disp(sa));
+        vec3 sb=normalize(sp+t2*e); vec3 pb=sb*(1.0+disp(sb));
+        vec3 nrm=normalize(cross(pa-p0,pb-p0));
+        vDisp=d0;
+        vVN=normalize(normalMatrix*nrm);
+        vec4 mv=modelViewMatrix*vec4(p0,1.0); vVP=mv.xyz;
+        gl_Position=projectionMatrix*mv;
+      }`,
+    fragmentShader:`
+      uniform vec3 uColorA,uColorB; uniform float uBright,uOpacity,uLevel;
+      varying float vDisp; varying vec3 vVN; varying vec3 vVP;
+      void main(){
+        vec3 N=normalize(vVN); vec3 V=normalize(-vVP);
+        float fres=pow(1.0-clamp(dot(N,V),0.0,1.0),3.4);
+        float m=clamp(vDisp*2.6+0.5,0.0,1.0);
+        vec3 body=mix(uColorA,uColorB,m);
+        // deep, textured core + luminous fresnel rim = a plasma sphere, not a white sun
+        vec3 col=body*(0.09+0.26*m) + uColorB*fres*(0.95+uLevel*0.4);
+        col*=uBright;
+        gl_FragColor=vec4(col,uOpacity);
+      }`,
+  });
+  const geo=new THREE.IcosahedronGeometry(1.0,6);
+  const orb=new THREE.Mesh(geo,mat);
+
+  // ---- particle nebula: an emotional cloud around the core ----
+  const PN=2000, pbase=new Float32Array(PN*3), pseed=new Float32Array(PN);
+  for(let i=0;i<PN;i++){
+    const y=1-(i/(PN-1))*2, rr=Math.sqrt(Math.max(0,1-y*y)), a=i*2.399963, rad=1.85+(i%41)/41*1.05;
+    pbase[i*3]=Math.cos(a)*rr*rad; pbase[i*3+1]=y*rad; pbase[i*3+2]=Math.sin(a)*rr*rad;
+    pseed[i]=(i%997)/997;
+  }
+  const pgeo=new THREE.BufferGeometry();
+  pgeo.setAttribute('position',new THREE.BufferAttribute(pbase,3));
+  pgeo.setAttribute('aSeed',new THREE.BufferAttribute(pseed,1));
+  const puni={uTime:{value:0},uLevel:{value:0},uColor:{value:new THREE.Color(COL.idle[1])},
+    uSwirl:{value:.08},uGather:{value:0},uSpread:{value:1},uPulse:{value:0},uSize:{value:1}};
+  const pmat=new THREE.ShaderMaterial({uniforms:puni,transparent:true,depthWrite:false,blending:THREE.AdditiveBlending,
+    vertexShader:`
+      attribute float aSeed; uniform float uTime,uLevel,uSwirl,uGather,uSpread,uPulse,uSize;
+      varying float vA;
+      void main(){
+        vec3 p=position; float r=length(p);
+        float ang=uTime*uSwirl*(0.5+aSeed); float ca=cos(ang), sa=sin(ang);
+        vec3 sp=vec3(p.x*ca-p.z*sa, p.y, p.x*sa+p.z*ca);   // swirl around Y
+        float rr=mix(r, mix(1.3,1.6,aSeed), uGather);       // gather into an orbit AROUND the core
+        rr*=uSpread;
+        rr+=uPulse*sin(uTime*2.2+aSeed*24.0)*0.4;           // breathing pulse (speaking/success)
+        rr+=uLevel*0.4*sin(uTime*3.0+aSeed*10.0);           // audio jitter
+        vec3 fp=normalize(sp)*rr; fp.y+=sin(uTime*0.3+aSeed*6.28)*0.07;
+        vec4 mv=modelViewMatrix*vec4(fp,1.0);
+        float tw=0.5+0.5*sin(uTime*1.5+aSeed*40.0);
+        vA=(0.10+0.26*tw)*(0.5+uLevel*0.7);                 // dim motes, not a blinding cloud
+        gl_PointSize=min(uSize*(0.5+aSeed*1.1)*(34.0/-mv.z), 9.0);  // fine stardust, not big bokeh
+        gl_Position=projectionMatrix*mv;
+      }`,
+    fragmentShader:`
+      uniform vec3 uColor; varying float vA;
+      void main(){ vec2 c=gl_PointCoord-0.5; float d=dot(c,c); if(d>0.25) discard;
+        gl_FragColor=vec4(uColor, smoothstep(0.25,0.0,d)*vA); }`,
+  });
+  const dust=new THREE.Points(pgeo,pmat);
+
+  // ---- reactor halo: two rings that spin up with activity ----
+  const mkRing=(rad,tube,tilt)=>{ const m=new THREE.Mesh(new THREE.TorusGeometry(rad,tube,16,240),
+    new THREE.MeshBasicMaterial({color:new THREE.Color(COL.idle[1]),transparent:true,opacity:0,blending:THREE.AdditiveBlending}));
+    m.rotation.x=tilt; return m; };
+  const ring=mkRing(1.5,0.006,1.15), ring2=mkRing(1.74,0.004,-0.6);
+
+  // everything lives in one group that leans toward the cursor (feels aware of you)
+  const world=new THREE.Group(); world.add(orb,dust,ring,ring2); scene.add(world);
+
+  const composer=new EffectComposer(renderer);
+  composer.addPass(new RenderPass(scene,camera));
+  const bloom=new UnrealBloomPass(new THREE.Vector2(1,1),0.5,0.5,0.72);  // threshold 0.72 → only rim/hotspots bloom
+  composer.addPass(bloom); composer.addPass(new OutputPass());
+
+  function resize3D(){ const w=innerWidth,h=innerHeight,dpr=Math.min(2,devicePixelRatio||1);
+    renderer.setPixelRatio(dpr); renderer.setSize(w,h); composer.setPixelRatio(dpr); composer.setSize(w,h);
+    bloom.setSize(w,h); camera.aspect=w/h; camera.updateProjectionMatrix(); }
+  resize3D(); window.addEventListener('resize',resize3D);
+
+  const colA=new THREE.Color(COL.idle[0]), colB=new THREE.Color(COL.idle[1]);
+  const tA=new THREE.Color(), tB=new THREE.Color();
+  vizMode='3d';
+  let bounce=0;                                  // 'happy' impulse (success / new turn)
+  window.__orbBounce=()=>{ bounce=1; };
+  function loop(){
+    requestAnimationFrame(loop);
+    const now=performance.now(), t=now/1000;
+    const lv=computeLevel(now);
+    const v=VIS[currentState]||VIS.idle;
+
+    // core energy
+    uni.uTime.value=t; uni.uLevel.value=lv;
+    uni.uAmp.value    += (v.amp   -uni.uAmp.value)*0.05;
+    uni.uFreq.value   += (v.freq  -uni.uFreq.value)*0.05;
+    uni.uSpeed.value  += (v.speed -uni.uSpeed.value)*0.05;
+    uni.uBright.value += (v.bright-uni.uBright.value)*0.06;
+    uni.uError.value  += ((currentState==='error'?1:0)-uni.uError.value)*0.12;
+    uni.uOpacity.value+= ((currentState==='disconnecting'?0.25:1)-uni.uOpacity.value)*0.08;
+
+    // colour: mood override > idle rainbow shimmer > per-emotion palette
+    if(moodRGB){ tA.setRGB(moodRGB[0]/255,moodRGB[1]/255,moodRGB[2]/255);
+      tB.setRGB(Math.min(1,moodRGB[0]/255+.28),Math.min(1,moodRGB[1]/255+.28),Math.min(1,moodRGB[2]/255+.28)); }
+    else if(currentState==='idle'){ tA.setHSL((t*0.03)%1,0.72,0.6); tB.setHSL((t*0.03+0.1)%1,0.85,0.72); }
+    else { const c=COL[currentState]||COL.idle; tA.set(c[0]); tB.set(c[1]); }
+    colA.lerp(tA,0.05); colB.lerp(tB,0.05);
+    uni.uColorA.value.copy(colA); uni.uColorB.value.copy(colB);
+    puni.uColor.value.copy(colB);
+
+    // particle nebula: emotional behaviour
+    puni.uTime.value=t; puni.uLevel.value=lv;
+    puni.uSwirl.value  += (v.pS-puni.uSwirl.value)*0.04;
+    puni.uGather.value += (v.pG-puni.uGather.value)*0.04;
+    puni.uSpread.value += (v.pR-puni.uSpread.value)*0.04;
+    puni.uPulse.value  += (v.pP-puni.uPulse.value)*0.06;
+
+    // core: self-spin + emotional squash/stretch + happy bounce
+    orb.rotation.y+=v.rot+lv*0.02; orb.rotation.x+=v.rot*0.4;
+    bounce*=0.90; const pulse=1+lv*0.18, by=bounce*0.12;   // pump with the beat (shape, not light)
+    orb.scale.x += (v.sx*pulse      - orb.scale.x)*0.12;
+    orb.scale.y += (v.sy*pulse + by - orb.scale.y)*0.12;
+    orb.scale.z += (v.sz*pulse      - orb.scale.z)*0.12;
+
+    // reactor rings: appear with activity, spin faster when thinking / in a call
+    const ringOn = inCall?0.7 : currentState==='thinking'?0.55 : currentState==='connecting'?0.5
+                 : currentState==='speaking'?(0.24+lv*0.25) : currentState==='success'?0.4 : 0;
+    const rs = currentState==='thinking'?0.05 : currentState==='connecting'?0.03 : inCall?0.012 : 0.02;
+    [ring,ring2].forEach((rg,i)=>{ rg.material.color.copy(colB);
+      rg.material.opacity += (ringOn-rg.material.opacity)*0.08;
+      rg.rotation.z+=rs*(i?-0.8:1); rg.rotation.y+=rs*0.4*(i?1:-1); });
+
+    // parallax: the whole being leans toward your cursor
+    world.rotation.y += (mx*0.30 - world.rotation.y)*0.04;
+    world.rotation.x += (my*0.20 - world.rotation.x)*0.04;
+
+    bloom.strength=0.30+(v.bloom-0.5)*0.4+lv*0.28;
+    composer.render();
+  }
+  loop();
+}
+
+/* --- 2D fallback: reactive canvas ring around the centre --- */
+const cv=$('viz'), g2=cv.getContext('2d'); let vsize=[0,0];
+const N=72, barVals=new Float32Array(N);
+const GRAD2={ listening:[[34,197,94],[167,243,208]], speaking:[[167,139,250],[240,171,252]],
+  thinking:[[245,165,36],[255,224,138]], connecting:[[34,211,238],[165,243,252]],
+  success:[[52,211,153],[187,247,208]], error:[[239,75,75],[255,179,179]] };
+function sizeViz(){ const dpr=Math.min(2,devicePixelRatio||1); vsize=[innerWidth,innerHeight];
+  cv.width=innerWidth*dpr; cv.height=innerHeight*dpr; g2.setTransform(dpr,0,0,dpr,0,0); }
+function drawViz(now){
+  if(vizMode!=='2d') return;
+  const lv=computeLevel(now);
+  g2.clearRect(0,0,vsize[0],vsize[1]);
+  const cx=vsize[0]/2, cy=vsize[1]/2, unit=Math.min(vsize[0],vsize[1]);
+  const R0=unit*0.14, maxBar=unit*0.075, minBar=unit*0.006;
+  const grad=GRAD2[currentState], flow=now/1000*(0.35+lv*2.4);
+  // soft core
+  const cg=g2.createRadialGradient(cx,cy,0,cx,cy,R0*1.5);
+  const cc=moodRGB?('rgba('+moodRGB[0]+','+moodRGB[1]+','+moodRGB[2]+','):(grad?('rgba('+grad[0][0]+','+grad[0][1]+','+grad[0][2]+',') :'rgba(120,170,255,');
+  cg.addColorStop(0,cc+(0.5+lv*0.4)+')'); cg.addColorStop(1,cc+'0)');
+  g2.fillStyle=cg; g2.beginPath(); g2.arc(cx,cy,R0*1.5,0,Math.PI*2); g2.fill();
+  for(let i=0;i<N;i++){
+    const wob=0.32+0.68*Math.abs(Math.sin(i*0.55+now/210+Math.cos(i*0.13)));
+    barVals[i]+=(lv*wob-barVals[i])*0.30;
+    const len=minBar+barVals[i]*maxBar, a=(i/N)*Math.PI*2-Math.PI/2, ca=Math.cos(a), sa=Math.sin(a);
+    let col,glow;
+    if(moodRGB){ const br=0.42+0.58*Math.min(1,barVals[i]*1.3);
+      col='rgb('+(moodRGB[0]*br|0)+','+(moodRGB[1]*br|0)+','+(moodRGB[2]*br|0)+')'; glow=col;
+    } else if(grad){ let tt=(i/N+flow)%1; tt=tt<0.5?tt*2:(1-tt)*2; const br=0.42+0.58*Math.min(1,barVals[i]*1.3);
+      const R=(grad[0][0]+(grad[1][0]-grad[0][0])*tt)*br|0,G=(grad[0][1]+(grad[1][1]-grad[0][1])*tt)*br|0,B=(grad[0][2]+(grad[1][2]-grad[0][2])*tt)*br|0;
+      col='rgb('+R+','+G+','+B+')'; glow=col;
+    } else { const hue=(i/N*360+now/40)%360; col='hsl('+hue+',92%,'+(52+lv*18)+'%)'; glow='hsl('+hue+',92%,60%)'; }
+    g2.strokeStyle=col; g2.lineWidth=Math.max(1.8,unit*0.006); g2.lineCap='round';
+    g2.shadowBlur=8+lv*20; g2.shadowColor=glow;
+    g2.beginPath(); g2.moveTo(cx+ca*R0,cy+sa*R0); g2.lineTo(cx+ca*(R0+len),cy+sa*(R0+len)); g2.stroke();
+  }
+  g2.shadowBlur=0; requestAnimationFrame(drawViz);
+}
+function initViz(){
+  init3D().catch(err=>{
+    console.warn('[aria] 3D unavailable, using 2D fallback:',err&&err.message);
+    $('scene').hidden=true; $('viz').hidden=false; vizMode='2d'; sizeViz();
+    window.addEventListener('resize',sizeViz); requestAnimationFrame(drawViz);
+  });
+}
+function sizeAll(){ if(vizMode==='2d') sizeViz(); }
+
+/* ---------- toasts ---------- */
+function toast(msg,ok){const d=document.createElement('div');d.className='toast';d.textContent=msg;
+  if(ok){d.style.borderColor='var(--good)';d.style.color='#c9ffcf';d.style.background='rgba(8,20,8,.92)';}
+  $('toasts').appendChild(d);
+  setTimeout(()=>{d.style.transition='opacity .4s,transform .4s';d.style.opacity='0';d.style.transform='translateY(8px)';setTimeout(()=>d.remove(),400);},ok?1600:4200);}
+
+/* ---------- websocket: react to every event ---------- */
+function connectWS(){
+  const ws=new WebSocket((location.protocol==='https:'?'wss://':'ws://')+location.host+'/ws');
+  ws.onopen=()=>{$('live').className='live on';$('connlabel').textContent='live';};
+  ws.onclose=()=>{$('live').className='live off';$('connlabel').textContent='reconnecting';setTimeout(connectWS,1500);};
+  ws.onerror=()=>ws.close();
+  ws.onmessage=ev=>{let m;try{m=JSON.parse(ev.data);}catch(_){return;}
+    switch(m.t){
+      case 'state': if(!PREVIEW) setState(m.state); break;
+      case 'call':  inCall=m.active; setCallUI(m.active); break;
+      case 'mood':  applyMood(m.rgb); break;
+      case 'level': lvlTarget=m.v; lvlEventAt=performance.now(); break;
+      case 'you':   bubble('You',m.text,'you'); flashSpeech(m.text,'you'); break;
+      case 'reply': bubble('Aria',m.text,'aria'); flashSpeech(m.text,'aria'); if(window.__orbBounce)window.__orbBounce(); break;
+      case 'board': handleBoard(m.op,m.data); break;
+      case 'status':applyStatus(m); break;
+      case 'rtc':   applyRtc(m); break;
+      case 'info':  toast(m.msg,true); break;
+      case 'error': toast(m.msg); break;
+      case 'nowplaying': applyNowPlaying(m); break;
+      case 'nowprogress': applyNowProgress(m); break;
+    }};
+}
+
+/* ---------- now-playing card + library browser (works without AI) ---------- */
+function music(action){ fetch('/api/music/'+action,{method:'POST'}).catch(()=>{}); }
+function musicPause(){ music($('npPause').textContent==='►' ? 'resume' : 'pause'); }
+function showPlayer(){ const c=$('nowcard'); if(c&&c.hidden){ c.hidden=false; applyNowPlaying({track:null}); } }
+
+let _lib=[], _libShown=[];
+async function toggleLib(force){
+  const el=$('liblist'); const show = (force!==undefined)?force:el.hidden;
+  el.hidden=!show;
+  if(show){ await loadLibrary(); const f=$('libFilter'); if(f) f.focus(); }
+}
+async function loadLibrary(){
+  try{ const r=await fetch('/api/music/library'); const j=await r.json(); _lib=j.tracks||[]; }catch(_){ _lib=[]; }
+  const rows=$('librows'); rows.onclick=e=>{ const b=e.target.closest('.librow'); if(b) music_play(_libShown[+b.dataset.i]); };
+  renderLib();
+}
+function renderLib(){
+  const q=($('libFilter').value||'').toLowerCase().trim();
+  _libShown=_lib.filter(n=>!q||n.toLowerCase().includes(q));
+  $('librows').innerHTML=_libShown.length
+    ? _libShown.map((n,i)=>'<button class="librow" data-i="'+i+'"><span class="li">♪</span><span class="lt">'+esc(n)+'</span></button>').join('')
+    : '<div class="libempty">'+(_lib.length?'No matches':'No music yet — drop audio files into the music folder')+'</div>';
+}
+function music_play(name){ if(!name) return; post('/api/music/play',{track:name}); toggleLib(false); }
+function playAll(sh){ post('/api/music/play_all',{shuffle:!!sh}); toggleLib(false); }
+
+function applyNowPlaying(m){
+  const card=$('nowcard'); if(!card) return;
+  card.hidden=false;                                     // persistent mini-player (always reachable)
+  if(!m.track){                                          // idle: nothing playing, but you can still browse
+    document.body.classList.remove('playing');
+    $('npTitle').textContent='Music';
+    $('npSub').textContent='Nothing playing — tap ☰ to browse';
+    $('npPause').textContent='►';
+    $('npArt').hidden=true; $('npArt').style.backgroundImage='';
+    $('nowcard').style.setProperty('--np','0%');
+    return;
+  }
+  document.body.classList.add('playing');
+  $('npTitle').textContent=m.title||m.track;
+  const bits=[]; if(m.artist) bits.push(m.artist);
+  bits.push((m.shuffle?'🔀 ':'')+(m.paused?'paused':'playing'));
+  if(m.queue&&m.queue.length) bits.push('+'+m.queue.length+' in queue');
+  $('npSub').textContent=bits.join(' · ');
+  $('npPause').textContent=m.paused?'►':'❚❚';
+  $('npShuf').classList.toggle('on',!!m.shuffle);
+  { const r=$('npRepeat'); if(r) r.classList.toggle('on', m.repeat!==false); }
+  const art=$('npArt');                                  // show cover only if one exists — no empty box
+  if(m.art){ art.style.backgroundImage="url('/api/music/artwork?t="+encodeURIComponent(m.track)+"')"; art.hidden=false; }
+  else { art.hidden=true; art.style.backgroundImage=''; }
+}
+function applyNowProgress(m){ if(m.total) $('nowcard').style.setProperty('--np',(100*m.pos/m.total).toFixed(1)+'%'); }
+
+/* Draggable + edge-dockable player. Drag near the left/right edge → snaps vertical;
+   near top/bottom → snaps as a bar; elsewhere → floats. State (position, dock side,
+   minimized) animates smoothly and persists across refreshes. */
+const SNAP = 60;   // px from an edge that triggers docking
+function _npUpdateMin(el){ const b=el.querySelector('.npmin'); if(b) b.textContent = el.dataset.min==='1' ? '⤢' : '–'; }
+function toggleMin(){ const c=$('nowcard'); if(!c) return;
+  c.dataset.min = c.dataset.min==='1' ? '' : '1'; _npUpdateMin(c);
+  requestAnimationFrame(()=>{ if(c._npReflow) c._npReflow(); c._npSave&&c._npSave(); }); }
+
+function makeDraggable(el, key){
+  if(!el) return;
+  const M=8;
+  const place=(x,y)=>{ el.style.left=x+'px'; el.style.top=y+'px';
+    el.style.right='auto'; el.style.bottom='auto'; el.style.transform='none'; };
+  const reflow=()=>{ // clamp / re-pin to the current dock after size or window changes
+    const w=el.offsetWidth||280,h=el.offsetHeight||70,d=el.dataset.dock||'free';
+    let x=parseFloat(el.style.left)||0, y=parseFloat(el.style.top)||0;
+    if(d==='left')  x=M;
+    if(d==='right') x=innerWidth-w-M;
+    if(d==='top')   y=M;
+    if(d==='bottom')y=innerHeight-h-M;
+    place(Math.max(M,Math.min(innerWidth-w-M,x)), Math.max(M,Math.min(innerHeight-h-M,y))); };
+  const save=()=>{ try{ localStorage.setItem(key,JSON.stringify({
+    x:parseFloat(el.style.left)||0, y:parseFloat(el.style.top)||0,
+    dock:el.dataset.dock||'free', min:el.dataset.min||'' })); }catch(_){} };
+  el._npSave=save; el._npReflow=reflow;
+
+  // restore saved state
+  try{ const p=JSON.parse(localStorage.getItem(key)||'null');
+    if(p){ if(p.dock) el.dataset.dock=p.dock; if(p.min) el.dataset.min=p.min; _npUpdateMin(el);
+      if(p.dock&&p.dock!=='free'){ place(p.x||M,p.y||M); requestAnimationFrame(reflow); }
+      else if(p.x!=null) place(p.x,p.y); } }catch(_){}
+
+  let sx,sy,ox,oy,drag=false;
+  el.style.cursor='grab'; el.style.touchAction='none';
+  el.addEventListener('pointerdown',e=>{
+    if(e.target.closest('button, input, a')) return;   // let the controls work
+    const r=el.getBoundingClientRect(); el.classList.add('dragging'); place(r.left,r.top);
+    drag=true; ox=r.left; oy=r.top; sx=e.clientX; sy=e.clientY;
+    el.setPointerCapture(e.pointerId); el.style.cursor='grabbing'; e.preventDefault();
+  });
+  el.addEventListener('pointermove',e=>{ if(!drag) return;
+    const w=el.offsetWidth,h=el.offsetHeight;
+    let x=ox+(e.clientX-sx), y=oy+(e.clientY-sy);
+    place(Math.max(M,Math.min(innerWidth-w-M,x)), Math.max(M,Math.min(innerHeight-h-M,y))); });
+  const end=()=>{ if(!drag) return; drag=false; el.style.cursor='grab';
+    const r=el.getBoundingClientRect();               // decide a dock from where it landed
+    let dock='free';
+    if(r.left<=SNAP) dock='left'; else if(innerWidth-r.right<=SNAP) dock='right';
+    else if(r.top<=SNAP) dock='top'; else if(innerHeight-r.bottom<=SNAP) dock='bottom';
+    el.dataset.dock=dock;
+    el.classList.remove('dragging');                  // re-enable the morph/snap animation
+    requestAnimationFrame(reflow); save(); };
+  el.addEventListener('pointerup',end); el.addEventListener('pointercancel',end);
+  addEventListener('resize',()=>{ if(el.style.left) reflow(); });
+}
+(function(){ const go=()=>makeDraggable($('nowcard'),'npPosV2');
+  if(document.readyState==='loading') addEventListener('DOMContentLoaded',go); else go(); })();
+
+/* ---------- boot ---------- */
+// preview mode: open /v2#preview to see the orb with no device, or /v2#state=speaking
+// (idle·listening·thinking·speaking·connecting·success·error·disconnecting) to preview an emotion.
+function applyPreview(){
+  const q=(location.search||'')+(location.hash||'');
+  if(!/preview|state=|[?&]s=/.test(q)) return false;
+  PREVIEW=true;
+  $('picker').classList.add('hidden'); document.body.classList.add('ready');
+  const m=/(?:state=|[?&]s=)([a-z]+)/.exec(q); if(m) setState(m[1]);
+  const L=/[?&]lvl=([0-9.]+)/.exec(q);        // pin a fake audio level to preview reactivity
+  if(L){ const val=parseFloat(L[1]); setInterval(()=>{ lvlTarget=val; lvlEventAt=performance.now(); },60); }
+  // ?you=…&say=… — preview the live subtitle (your line, then Aria's reply crossfading in)
+  const youp=/[?&]you=([^&]+)/.exec(q); if(youp) flashSpeech(decodeURIComponent(youp[1].replace(/\+/g,' ')),'you');
+  const say=/[?&]say=([^&]+)/.exec(q);  if(say)  flashSpeech(decodeURIComponent(say[1].replace(/\+/g,' ')),'aria');
+  if(/[?&#]np\b/.test(q)){                     // ?np — preview the card; &dock=left|right|top|bottom, &min=1
+    applyNowPlaying({track:'Amr Diab - Al Leila', title:'Al Leila', artist:'Amr Diab',
+                     art:false, shuffle:true, paused:false, repeat:true, queue:['Song Two','Song Three']});
+    applyNowProgress({pos:37, total:100});
+    const d=/[?&]dock=([a-z]+)/.exec(q); const card=$('nowcard');
+    if(d){ card.dataset.dock=d[1]; card.style.transform='none';
+      if(d[1]==='left') card.style.cssText+=';left:8px;top:80px;right:auto;bottom:auto';
+      if(d[1]==='right'){ card.style.cssText+=';right:8px;left:auto;top:80px;bottom:auto'; requestAnimationFrame(()=>card._npReflow&&card._npReflow()); }
+      if(d[1]==='top') card.style.cssText+=';top:8px;left:50%';
+      if(d[1]==='bottom'){ card.style.cssText+=';bottom:8px;top:auto;left:50%'; } }
+    if(/[?&]min=1/.test(q)){ card.dataset.min='1'; _npUpdateMin(card); }
+    if(/[?&]lib/.test(q)) toggleLib(true);
+  }
+  poke(); sizeAll(); return true;
+}
+setState('idle');
+initViz();
+connectWS();
+(async function boot(){
+  if(applyPreview()) return;
+  await loadDevices();
+  const auto = selected && selected.kind==='wifi' && selected.online;
+  if(auto) startSession(); else showPicker();
+})();
+window.addEventListener('hashchange',applyPreview);
+poke();
+</script>
+</body>
+</html>

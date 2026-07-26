@@ -1,0 +1,42 @@
+# ─── Secrets (NEVER commit) ───────────────────────────────────────────────
+# API keys: ANTHROPIC / OPENAI / GOOGLE
+.env
+# board WiFi SSID + password (copied to the device)
+wifi_config.py
+# cached OAuth tokens / auth
+anghami_tokens.json
+music/cookies.txt
+*.pem
+*.key
+
+# ─── Python env / caches ──────────────────────────────────────────────────
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+
+# ─── Runtime state / data (regenerated at runtime) ────────────────────────
+alerts.json
+conversation.json
+*.log
+
+# ─── Large binaries (re-downloadable / not source) ────────────────────────
+refs/firmware/*.bin
+music/*.mp3
+music/*.mp4
+music/*.m4a
+music/*.aac
+music/*.wav
+music/*.aiff
+music/*.flac
+assets/*.mp3
+assets/*.mp4
+
+# ─── OS / editor cruft ────────────────────────────────────────────────────
+.DS_Store
+*.swp
+*~
+.idea/
+.vscode/
