@@ -7,10 +7,12 @@ The host/port move into ``config/server.yaml`` in the config step.
 import uvicorn
 
 from .app import app
+from .config import cfg
 
 
 def main():
-    uvicorn.run(app, host="127.0.0.1", port=8000, log_level="warning")
+    uvicorn.run(app, host=cfg.server.network.host, port=cfg.server.network.port,
+                log_level="warning")
 
 
 if __name__ == "__main__":

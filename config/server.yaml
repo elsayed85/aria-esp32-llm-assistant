@@ -1,0 +1,50 @@
+# Aria server (brain) configuration — how the assistant behaves.
+# Non-secret only. API keys live in .env (ANTHROPIC/OPENAI/GOOGLE_API_KEY).
+# Edit and restart the server (python -m server) to apply.
+
+network:
+  host: 127.0.0.1          # localhost-only dashboard
+  port: 8000
+
+# The one home identity. Used for weather/time/trains/holidays defaults, the
+# live-clock line, and web-search locality. (Was duplicated across dashboard.py
+# and agent_tools.py — now a single source.)
+home:
+  label: "Springfield, Germany"
+  city: "Springfield"
+  country: "DE"
+  lat: 48.0000
+  lon: 11.0000
+  tz: "Europe/Berlin"
+  region: "DE-BY"          # ISO subdivision (regional holiday filter)
+  region_name: "Bavaria"   # human name (web-search locality)
+  station: "Springfield"       # default train station
+
+models:
+  llm: "claude-haiku-4-5-20251001"   # fastest measured; overrideable here
+  llm_max_tokens: 500
+  tool_rounds: 8                      # max Claude tool-call rounds per turn
+  stt: "whisper-1"
+  stt_language: "en"
+  tts: "gpt-4o-mini-tts"
+  tts_voice: "nova"                  # env BOARD_VOICE overrides
+  gemini_live: "gemini-3.1-flash-live-preview"      # "ears" (call mode)
+  gemini_tts: "gemini-2.5-flash-preview-tts"        # speak_text (multilingual)
+  gemini_tts_voice: "Kore"
+
+timing:
+  status_poll: 3.0         # seconds between board telemetry queries
+  rtc_every: 5             # refresh on-board clock every Nth poll
+  call_max_empties: 3      # silent listens before a call auto-hangs-up
+  btn_swallow: 6.0         # swallow-window (s) for a phantom latch after a stop
+  alert_pings: 3           # gentle pings when a timer fires
+  alert_gap: 18            # seconds between pings
+  web_search_max_uses: 5
+
+voice:
+  default_delivery: "warm, friendly and natural"
+  connect_line: "Aria online."
+  disconnect_line: "Going offline. Talk soon."
+
+# Verbose per-turn timing/trace. Env ARIA_DEBUG overrides.
+debug: false

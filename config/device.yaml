@@ -1,0 +1,19 @@
+# Device configuration — the board itself + the contract the server and firmware
+# must agree on. Supersedes the old board.conf. The server reads board_ip/port to
+# reach the board; fs/hold_ms/wifi are the shared contract the firmware mirrors
+# (see firmware/voice_server.py config block).
+
+board_ip: "192.168.178.117"   # board's WiFi IP (set a static DHCP lease to keep it)
+board_port: 8888
+
+# Shared audio/interaction contract (server and firmware must match):
+fs: 16000            # sample rate (Hz); 16-bit mono PCM everywhere
+hold_ms: 700         # K2 tap-vs-hold threshold on the device
+
+# Firmware WiFi resilience (consumed by the device firmware; documented here as
+# the source of truth for the firmware config block).
+wifi:
+  connect_timeout_s: 20
+  reconnect_backoff_start_s: 1.0
+  reconnect_backoff_max_s: 30.0
+  watchdog_timeout_s: 30

@@ -10,18 +10,12 @@ import struct
 import threading
 import time
 import wave
-from pathlib import Path
 
-FS = 16000   # board mic/speaker sample rate
+from server.config import cfg   # board target + shared board contract (supersedes board.conf)
 
-_conf = {}
-for _l in (Path(__file__).parent / "board.conf").read_text().splitlines():
-    if "=" in _l:
-        k, v = _l.split("=", 1)
-        _conf[k.strip()] = v.strip()
-
-HOST = _conf.get("BOARD_IP", "192.168.178.117")
-PORT = int(_conf.get("BOARD_PORT", "8888"))
+FS = cfg.device.fs              # board mic/speaker sample rate (16 kHz)
+HOST = cfg.device.board_ip
+PORT = cfg.device.board_port
 _LOCK = threading.Lock()
 
 

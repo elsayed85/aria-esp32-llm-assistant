@@ -16,9 +16,12 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-# Alex's home — hardcoded so "what's the weather?" resolves instantly without a
-# geocode round-trip. Coords/tz from Open-Meteo's own geocoder for Springfield.
-HOME = {"label": "Springfield, Germany", "lat": 48.0000, "lon": 11.0000, "tz": "Europe/Berlin"}
+from server.config import cfg   # single home identity, shared with the server
+
+# Home comes from config/server.yaml so "what's the weather?" resolves instantly
+# without a geocode round-trip — one source of truth shared with the dashboard.
+HOME = {"label": cfg.server.home.label, "lat": cfg.server.home.lat,
+        "lon": cfg.server.home.lon, "tz": cfg.server.home.tz}
 
 # Canonical WMO weather-interpretation codes (open-meteo returns these as ints).
 WMO = {
@@ -222,7 +225,7 @@ COUNTRY_ALIASES = {"germany": "DE", "deutschland": "DE", "france": "FR", "austri
                    "united states": "US", "america": "US", "uk": "GB",
                    "united kingdom": "GB", "england": "GB", "netherlands": "NL",
                    "poland": "PL", "ireland": "IE", "portugal": "PT", "belgium": "BE"}
-HOME_REGION = "DE-BY"   # Bavaria — Springfield's state, for regional-holiday filtering
+HOME_REGION = cfg.server.home.region   # e.g. DE-BY (Bavaria) — regional-holiday filter
 
 
 def _country_code(country):
@@ -297,7 +300,7 @@ def _dbf(query):
 def get_trains(station=None, to=None, count=3):
     """Live departures from a German station. Default station = Springfield (home).
     `to` filters to trains actually heading toward that city (onward route only)."""
-    st = _station_alias(station) if (station and station.strip()) else "Springfield"
+    st = _station_alias(station) if (station and station.strip()) else cfg.server.home.station
     data = _dbf(st)
     # dbf now returns an "ambiguous station" doc with candidate codes instead of a
     # departures board for a plain name — resolve to the first candidate and retry.

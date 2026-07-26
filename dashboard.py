@@ -22,13 +22,6 @@ import wave
 from pathlib import Path
 
 DIR = Path(__file__).parent
-_env = DIR / ".env"
-if _env.exists():
-    for _l in _env.read_text().splitlines():
-        _l = _l.strip()
-        if _l and not _l.startswith("#") and "=" in _l:
-            _k, _v = _l.split("=", 1)
-            os.environ.setdefault(_k.strip(), _v.strip().strip('"').strip("'"))
 
 import anthropic
 import openai
@@ -38,6 +31,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, Response
 
 import agent_tools
 import boardctl
+from server.config import cfg   # loads .env + config/*.yaml; the single source of truth
 
 try:
     import gemini_tts     # Gemini multilingual TTS for the speak_text tool
@@ -70,7 +64,7 @@ oai = openai.OpenAI(timeout=30.0, max_retries=1)
 claude = anthropic.Anthropic(timeout=20.0, max_retries=1)
 
 # Verbose per-turn timing/trace, off unless ARIA_DEBUG is set (was always-on prints).
-DEBUG = os.environ.get("ARIA_DEBUG", "").lower() in ("1", "true", "yes", "on")
+DEBUG = cfg.server.debug
 
 
 def _dbg(msg):
@@ -78,38 +72,15 @@ def _dbg(msg):
         print(msg)
 
 
-VOICE = os.environ.get("BOARD_VOICE", "nova")
-MODEL = "claude-haiku-4-5-20251001"
-SYSTEM = (
-    "You are Aria, Alex's warm, friendly voice assistant living inside a small ESP32 speaker. "
-    "Reply in at most two or three short sentences of plain spoken English. "
-    "No markdown, lists, emoji, headings, or symbols — only natural words to be read aloud. "
-    "Begin EVERY reply with a short delivery cue in double parentheses describing how it should be "
-    "spoken, then the words — e.g. ((warm and calm)) Sure, happy to help. "
-    "Adapt the cue to the mood of the moment (upbeat, gentle, excited, reassuring, playful…). "
-    "For music (all from the device's local library): search_music_library finds or lists songs, "
-    "play_music plays one song by name, play_playlist queues many (all songs, by artist, or shuffled), "
-    "music_control skips / goes back / pauses / resumes / stops what's playing, and add_to_library "
-    "downloads a song from the internet when it isn't in the library yet. "
-    "For anything about weather, temperature, rain, wind, or the forecast, use the get_weather tool; "
-    "for the current time or date anywhere, use the get_time tool. "
-    "Alex's home is Springfield, Germany, and his home train station is Springfield — for weather, time, "
-    "or trains there just answer, never ask which city or station. "
-    "You also have tools for German train departures (get_trains), public holidays (get_holidays), "
-    "and live web search — use web search whenever the answer needs current or recent information "
-    "you don't already know (news, prices, events, latest facts). "
-    "You can control the device itself: set_light for its mood light, set_brightness and set_volume, "
-    "chime to play a sound, and set_timer, set_alarm, set_reminder, list_alerts, and cancel_alert. "
-    "The current local date and time is given at the end of this prompt, so use it as 'now': treat "
-    "anything counted from now — 'in ten seconds', 'in five minutes', 'a minute from now', 'in an "
-    "hour' — as a set_timer (it takes minutes and seconds, and short countdowns like ten seconds "
-    "work fine); use set_alarm only for a specific clock time such as 7:30. "
-    "To say something aloud in another language (Arabic, German, French, Japanese…) or in a "
-    "different voice, use the speak_text tool with the phrase written in that language. "
-    "Just act using the right tool; only ask a question when you're genuinely missing something, "
-    "like how long a timer should run."
-)
-DEFAULT_DELIVERY = "warm, friendly and natural"
+VOICE = cfg.server.models.tts_voice
+MODEL = cfg.server.models.llm
+MAX_TOKENS = cfg.server.models.llm_max_tokens
+TOOL_ROUNDS = cfg.server.models.tool_rounds
+STT_MODEL = cfg.server.models.stt
+STT_LANGUAGE = cfg.server.models.stt_language
+TTS_MODEL = cfg.server.models.tts
+SYSTEM = cfg.system_prompt          # prompts/system.txt (home identity templated in)
+DEFAULT_DELIVERY = cfg.server.voice.default_delivery
 SEARCH_MUSIC_TOOL = {
     "name": "search_music_library",
     "description": ("Search the speaker's local music library and list what's available. Give a "
@@ -171,18 +142,19 @@ ADD_MUSIC_TOOL = {
                         "description": "Song and artist to fetch, e.g. 'Amr Diab Tamally Maak'."}},
                      "required": ["query"]},
 }
-CONNECT_LINE = "Aria online."
-DISCONNECT_LINE = "Going offline. Talk soon."
+CONNECT_LINE = cfg.server.voice.connect_line
+DISCONNECT_LINE = cfg.server.voice.disconnect_line
 
 # Anthropic native server tool — runs on Anthropic's side, results come back in the
 # same response (may end with stop_reason "pause_turn", handled in _claude).
 WEB_SEARCH_TOOL = {
     "type": "web_search_20260209",
     "name": "web_search",
-    "max_uses": 5,
+    "max_uses": cfg.server.timing.web_search_max_uses,
     "allowed_callers": ["direct"],   # let fast models (Haiku) use it; no programmatic calling
-    "user_location": {"type": "approximate", "city": "Springfield",
-                      "region": "Bavaria", "country": "DE", "timezone": "Europe/Berlin"},
+    "user_location": {"type": "approximate", "city": cfg.server.home.city,
+                      "region": cfg.server.home.region_name, "country": cfg.server.home.country,
+                      "timezone": cfg.server.home.tz},
 }
 
 # Named colours for the mood-light tool. Needs firmware v3 (MOOD/MOODOFF/BRIGHT) on
@@ -297,7 +269,7 @@ _interrupt = False     # stop the current playback (hang-up / end call)
 _call_active = False   # continuous call loop running
 _hangup_requested = False  # end_call tool asked to hang up (after the current reply plays)
 _call_task = None
-CALL_MAX_EMPTIES = 3   # consecutive silent listens (~15s each) before a call auto-hangs-up
+CALL_MAX_EMPTIES = cfg.server.timing.call_max_empties   # silent listens before a call auto-hangs-up
 #                        so an abandoned call stops the orb sitting on "Listening" forever
 _pending_speech = None # wav queued by the speak_text tool (Gemini multilingual voice)
 _dispatching = False   # music/speech currently streaming to the device
@@ -307,7 +279,7 @@ _dispatching = False   # music/speech currently streaming to the device
 # button loop doesn't spontaneously start a talk turn / restart the call ("it shows
 # speaking even though the device isn't"). Best-effort — the real fix is in firmware.
 _swallow_press_until = 0.0
-BTN_SWALLOW = 6.0      # seconds to swallow one phantom press after a server-side stop
+BTN_SWALLOW = cfg.server.timing.btn_swallow   # seconds to swallow one phantom press after a stop
 # --- music player (background queue) ---
 _music_queue = []      # upcoming tracks: [(path, display_name), ...]
 _music_current = None  # (path, name) now playing, or None
@@ -374,8 +346,8 @@ async def set_state(name):
 # single server-side loop queries it and fans the result out over the WebSocket.
 # Browsers no longer HTTP-poll: the dashboard tiles update straight from these
 # pushes, and the clock/uptime tick locally in between for a live feel.
-STATUS_POLL = 3.0        # seconds between board telemetry queries
-RTC_EVERY = 5            # refresh the on-board clock every Nth poll (drift correction)
+STATUS_POLL = cfg.server.timing.status_poll   # seconds between board telemetry queries
+RTC_EVERY = cfg.server.timing.rtc_every       # refresh the on-board clock every Nth poll
 
 
 async def _emit_status():
@@ -460,7 +432,7 @@ def _transcribe(wav):
         _wf = wave.open(mono, "wb"); _wf.setnchannels(1); _wf.setsampwidth(2)
         _wf.setframerate(16000); _wf.writeframes(pcm); _wf.close()
     with open(mono, "rb") as f:
-        text = oai.audio.transcriptions.create(model="whisper-1", file=f, language="en").text.strip()
+        text = oai.audio.transcriptions.create(model=STT_MODEL, file=f, language=STT_LANGUAGE).text.strip()
     if (peak < 700 or rms < 90) and _norm(text) in _HALLUCINATIONS:
         return ""                            # near-silent clip + canned phrase = hallucination
     return text
@@ -653,7 +625,7 @@ def _run_tool(name, inp):
     return "Unknown tool."
 
 
-HOME_TZ = "Europe/Berlin"          # Alex's home timezone (Springfield)
+HOME_TZ = cfg.server.home.tz          # Alex's home timezone
 
 
 def _system_prompt():
@@ -663,8 +635,8 @@ def _system_prompt():
         from zoneinfo import ZoneInfo
         now = datetime.datetime.now(ZoneInfo(HOME_TZ))
         stamp = now.strftime("%A, %B %d %Y, %I:%M %p").replace(" 0", " ")
-        return SYSTEM + (" Right now it is %s in Springfield (%s); use this as the current "
-                         "local time whenever you need to know 'now'." % (stamp, HOME_TZ))
+        return SYSTEM + (" Right now it is %s in %s (%s); use this as the current "
+                         "local time whenever you need to know 'now'." % (stamp, cfg.server.home.city, HOME_TZ))
     except Exception:
         return SYSTEM
 
@@ -679,9 +651,9 @@ def _claude(text):
     reply = "Sorry, I got a little tangled up there."
     tool_ring = False                        # ring goes red while a tool/web-search runs
     try:
-        for _round in range(8):              # bounded tool-use loop
+        for _round in range(TOOL_ROUNDS):    # bounded tool-use loop
             _ct = time.time()
-            resp = claude.messages.create(model=MODEL, max_tokens=500, system=_system_prompt(),
+            resp = claude.messages.create(model=MODEL, max_tokens=MAX_TOKENS, system=_system_prompt(),
                                           messages=msgs, tools=ALL_TOOLS)
             _dbg("[CLAUDE] round %d api=%.1fs stop=%s" % (_round, time.time() - _ct, resp.stop_reason))
             if resp.stop_reason in ("pause_turn", "tool_use") and not tool_ring:
@@ -802,7 +774,7 @@ def _clock_delay(hhmm):
         return None
     try:
         from zoneinfo import ZoneInfo
-        now = datetime.datetime.now(ZoneInfo("Europe/Berlin"))
+        now = datetime.datetime.now(ZoneInfo(HOME_TZ))
     except Exception:
         return None
     target = now.replace(hour=hh, minute=mm, second=0, microsecond=0)
@@ -839,8 +811,8 @@ def _load_alerts():
     _save_alerts()
 
 
-ALERT_PINGS = 3        # gentle attention pings when a timer fires (initial + 2 soft reminders)
-ALERT_GAP = 18         # seconds between pings; the whole thing self-stops after the last one
+ALERT_PINGS = cfg.server.timing.alert_pings   # gentle attention pings when a timer fires
+ALERT_GAP = cfg.server.timing.alert_gap       # seconds between pings; self-stops after the last
 
 
 def _alerts_payload():
@@ -1092,7 +1064,7 @@ def _tts_wav(text, instructions=None, slot=""):
     raw, final = "/tmp/dash_tts%s.wav" % slot, "/tmp/dash_speech%s.wav" % slot
     instr = "Speak in a %s tone — natural, human and conversational." % (instructions or DEFAULT_DELIVERY)
     with oai.audio.speech.with_streaming_response.create(
-        model="gpt-4o-mini-tts", voice=VOICE, input=text,
+        model=TTS_MODEL, voice=VOICE, input=text,
         instructions=instr, response_format="wav") as r:
         r.stream_to_file(raw)
     subprocess.run(["afconvert", "-f", "WAVE", "-d", "LEI16@16000", "-c", "1", raw, final], check=True)
@@ -2177,4 +2149,4 @@ async def api_reset_memory():
 
 
 if __name__ == "__main__":
-    uvicorn.run(app, host="127.0.0.1", port=8000, log_level="warning")
+    uvicorn.run(app, host=cfg.server.network.host, port=cfg.server.network.port, log_level="warning")

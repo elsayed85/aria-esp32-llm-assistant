@@ -9,9 +9,17 @@ device over TCP (see server.boardctl), and serves the dashboard UI.
 
 Refactor note: this package is being carved out of the original top-level
 ``dashboard.py`` one concern at a time (config, state, tools, pipeline, ...).
-Until that carve completes, ``server.app`` re-exports the app from
-``dashboard`` so the entrypoint is stable throughout.
+``app`` is exposed lazily (via ``__getattr__``) so importing a leaf module such
+as ``server.config`` never drags in the whole app / dashboard — which would cause
+an import cycle.
 """
-from .app import app
+
+
+def __getattr__(name):
+    if name == "app":
+        from .app import app
+        return app
+    raise AttributeError("module %r has no attribute %r" % (__name__, name))
+
 
 __all__ = ["app"]
