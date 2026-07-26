@@ -37,11 +37,19 @@ dashboard dash: ## Run the Aria server/dashboard (venv python, auto-loads .env) 
 	$(PY) -m server
 
 # ---- firmware / board ----
+.PHONY: check-states
+check-states: ## Regenerate states_gen.py from the state contract + syntax-check firmware
+	$(PY) scripts/gen_states.py
+	$(PY) -m py_compile $(FIRMWARE) states_gen.py
+	@echo "states_gen.py regenerated; firmware syntax OK."
+
 .PHONY: deploy redeploy
-deploy redeploy: ## Copy $(FIRMWARE) -> :main.py and reset the board
+deploy redeploy: check-states ## Copy firmware (+states_gen.py) -> board and reset
 	$(MP) fs cp $(FIRMWARE) :main.py
+	$(MP) fs cp states_gen.py :states_gen.py
 	$(MP) reset
-	@echo "Deployed $(FIRMWARE) as :main.py and reset. Board re-enumerates in ~2-4s."
+	@echo "Deployed $(FIRMWARE) + states_gen.py as :main.py/:states_gen.py and reset."
+	@echo "Board re-enumerates in ~2-4s."
 
 .PHONY: rollback
 rollback: ## Restore $(BACKUP) -> :main.py and reset (undo a bad deploy)

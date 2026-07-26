@@ -45,6 +45,32 @@ FS = 16000
 PORT = 8888
 PREBUFFER_BYTES = int(FS * 2 * 0.4)
 
+# ---- resilience config (mirrors config/device.yaml on the server side) ----
+WIFI_CONNECT_TIMEOUT_MS = 20000   # per WiFi connect attempt before retrying
+WIFI_BACKOFF_START_MS = 1000      # first retry wait; doubles up to the cap
+WIFI_BACKOFF_MAX_MS = 30000
+WDT_TIMEOUT_S = 0                 # hardware watchdog: 0 = OFF. Set e.g. 30 to auto-reboot a
+                                  # wedged board — enable only after confirming it doesn't
+                                  # false-fire (it's fed in the idle loop, WiFi retries, and
+                                  # the play/record chunk loops).
+
+wdt = None
+
+
+def _feed_wdt():
+    if wdt is not None:
+        wdt.feed()
+
+
+# Ring colours / auto-revert / valid state names are generated from the server's state
+# contract (server/state.py -> firmware/states_gen.py, via `make check-states`). If the
+# generated file isn't on the board the ring degrades to the idle rainbow, never crashes.
+try:
+    from states_gen import STATE_RGB, BOARD_STATES, REVERT_MS
+except Exception as _e:
+    print("states_gen missing, ring degraded to rainbow:", _e)
+    STATE_RGB, BOARD_STATES, REVERT_MS = {}, (), {}
+
 ES8311_INIT = [
     (0x00, 0x80), (0x01, 0x3F), (0x02, 0x00), (0x03, 0x10), (0x04, 0x10),
     (0x05, 0x00), (0x06, 0x03), (0x07, 0x00), (0x08, 0xFF), (0x09, 0x0C),
@@ -250,12 +276,6 @@ def idle_anim(phase):
 ui_state = "idle"
 state_since = time.ticks_ms()
 
-STATE_COLORS = {"thinking": (255, 150, 0), "tool": (255, 0, 0),
-                "connecting": (0, 180, 255), "ready": (0, 220, 60),
-                "success": (0, 220, 60), "error": (255, 0, 0),
-                "disconnecting": (120, 120, 130)}
-
-
 def _paint(color, br):
     v = _px(int(color[0] * br * bright), int(color[1] * br * bright), int(color[2] * br * bright))
     for k in range(NUM_LEDS):
@@ -289,25 +309,23 @@ def _revert(ms, to="idle"):
 
 
 def render_state(phase):
+    # Colours + auto-revert come from the generated contract (STATE_RGB / REVERT_MS).
+    # If the contract file is missing, `col` is None and we fall through to the calm
+    # idle rainbow — degraded but safe, never a crash.
     if mood is not None:
         apply_mood(); return                 # an explicit user colour wins (solid)
     s = ui_state
-    if s == "thinking":
-        _comet(STATE_COLORS["thinking"], phase)
-    elif s == "tool":
-        _comet(STATE_COLORS["tool"], phase)
-    elif s == "connecting":
-        _comet(STATE_COLORS["connecting"], phase)
-    elif s == "ready":
-        _swell(STATE_COLORS["ready"], phase); _revert(1200)
-    elif s == "success":
-        _swell(STATE_COLORS["success"], phase); _revert(1200)
-    elif s == "error":
-        _blink(STATE_COLORS["error"], phase); _revert(1600)
-    elif s == "disconnecting":
-        _paint(STATE_COLORS["disconnecting"], 0.3); _revert(1200, "off")
+    col = STATE_RGB.get(s)
+    if s in ("thinking", "tool", "connecting") and col:
+        _comet(col, phase)
+    elif s in ("ready", "success") and col:
+        _swell(col, phase); _revert(REVERT_MS.get(s, 1200))
+    elif s == "error" and col:
+        _blink(col, phase); _revert(REVERT_MS.get(s, 1600))
+    elif s == "disconnecting" and col:
+        _paint(col, 0.3); _revert(REVERT_MS.get(s, 1200), "off")
     elif s == "listening":                    # instant green feedback before REC starts
-        _swell((0, 220, 60), phase, period=20); _revert(6000)
+        _swell(col or (34, 197, 94), phase, period=20); _revert(REVERT_MS.get(s, 6000))
     elif s == "off":
         set_leds(0, 0, 0)
     else:                                     # idle / unknown -> calm rainbow
@@ -326,6 +344,7 @@ def do_play(conn):
             chunk = conn.recv(2048)
             if not chunk:
                 break
+            _feed_wdt()
             data = carry + chunk
             usable = len(data) - (len(data) & 1)
             frame, carry = data[:usable], data[usable:]
@@ -386,6 +405,7 @@ def do_record(conn, secs, beep=True):
     bprev = _talk()                          # baseline: ignore a still-held start press
     try:
         while got < total:
+            _feed_wdt()
             n = audio.readinto(mv)
             if n:
                 send_all(conn, mv[:n]); got += n     # ship samples first
@@ -509,20 +529,43 @@ def readline(conn):
     return b.decode().strip()
 
 
-# ---- WiFi ----
+# ---- WiFi (reconnect-forever; a post-boot drop must never wedge the board) ----
 wlan = network.WLAN(network.STA_IF)
-wlan.active(True)
-if not wlan.isconnected():
-    print("Connecting to WiFi:", SSID)
-    wlan.connect(SSID, PASSWORD)
-    t = 0
-    while not wlan.isconnected() and t < 25000:
-        time.sleep_ms(250); t += 250
-if not wlan.isconnected():
-    print("WIFI_FAIL"); set_leds(30, 0, 0); raise SystemExit
-ip = wlan.ifconfig()[0]
+
+
+def wifi_connect():
+    """Join WiFi, retrying forever with capped exponential backoff. Replaces the old
+    connect-once-or-SystemExit, which silently killed the board on any drop."""
+    wlan.active(True)
+    backoff = WIFI_BACKOFF_START_MS
+    while not wlan.isconnected():
+        print("Connecting to WiFi:", SSID)
+        try:
+            wlan.connect(SSID, PASSWORD)
+        except OSError as e:
+            print("wifi connect err", e)
+        t = 0
+        while not wlan.isconnected() and t < WIFI_CONNECT_TIMEOUT_MS:
+            time.sleep_ms(250); t += 250; _feed_wdt()
+        if wlan.isconnected():
+            break
+        set_leds(30, 0, 0)                     # dim red while retrying
+        print("WIFI retry in %dms" % backoff)
+        b = 0
+        while b < backoff:
+            time.sleep_ms(250); b += 250; _feed_wdt()
+        backoff = min(backoff * 2, WIFI_BACKOFF_MAX_MS)
+    return wlan.ifconfig()[0]
+
+
+ip = wifi_connect()
 print("WIFI_OK IP=%s PORT=%d" % (ip, PORT))
 set_leds(0, 0, 6)   # dim blue = idle/ready
+
+# ---- optional hardware watchdog (auto-reboot a wedged board). OFF by default. ----
+if WDT_TIMEOUT_S > 0:
+    from machine import WDT
+    wdt = WDT(timeout=WDT_TIMEOUT_S * 1000)
 
 srv = socket.socket()
 srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -539,7 +582,12 @@ while True:
         scan_buttons()
         idle_phase += 1
         render_state(idle_phase)
+        _feed_wdt()
+        if not wlan.isconnected():  # WiFi dropped post-boot -> rejoin instead of wedging
+            print("WIFI dropped, reconnecting")
+            wifi_connect()
         continue
+    _feed_wdt()
     conn.settimeout(8)              # bounded: a dead/slow client can't wedge the board
     try:
         cmd = readline(conn)
@@ -587,8 +635,13 @@ while True:
             _btn_latched = None
             reply(conn, json.dumps({"btn": b, "vol": vol}))
         elif op == "STATE":
-            ui_state = p[1].lower() if len(p) > 1 else "idle"
-            state_since = time.ticks_ms()
+            s = p[1].lower() if len(p) > 1 else "idle"
+            # Only accept states the contract knows (BOARD_STATES). An unknown name is
+            # ignored (keep current) instead of blanking the ring to rainbow. If the
+            # generated contract is absent, accept anything (old behaviour).
+            if (not BOARD_STATES) or (s in BOARD_STATES):
+                ui_state = s
+                state_since = time.ticks_ms()
             reply(conn, "OK")
         else:
             reply(conn, "ERR unknown")
