@@ -70,6 +70,10 @@ cp: ## Copy a file to the board (make cp FILE=lib/es8311.py DEST=:lib/es8311.py)
 	$(MP) fs cp $(FILE) $(DEST)
 
 # ---- self-tests ----
+.PHONY: test
+test: ## Run the smoke-test safety net (stdlib unittest, no hardware needed)
+	$(PY) -m unittest discover -s tests -p 'test_*.py'
+
 .PHONY: test-tools
 test-tools: ## Self-test the keyless Claude tools (weather/time/etc.)
 	$(PY) agent_tools.py
