@@ -14,23 +14,24 @@ import unittest
 
 from server import agent_tools
 from server import app as dashboard   # the app module (was top-level dashboard.py)
+from server import musiclib           # local music library helpers
 
 
 class PureHelpers(unittest.TestCase):
     """String/scoring/parsing helpers — no I/O."""
 
     def test_norm(self):
-        self.assertEqual(dashboard._norm("Amr Diab - Al Leila!"), "amr diab al leila")
-        self.assertEqual(dashboard._norm("  hip_hop  "), "hip hop")
+        self.assertEqual(musiclib._norm("Amr Diab - Al Leila!"), "amr diab al leila")
+        self.assertEqual(musiclib._norm("  hip_hop  "), "hip hop")
 
     def test_pretty(self):
-        self.assertEqual(dashboard._pretty("Amr_Diab-Al_Leila"), "Amr Diab Al Leila")
+        self.assertEqual(musiclib._pretty("Amr_Diab-Al_Leila"), "Amr Diab Al Leila")
 
     def test_score_ranks_exact_over_prefix_over_substring(self):
-        exact = dashboard._score("al leila", "alleila", {"al", "leila"}, "al leila")
-        prefix = dashboard._score("al", "al", {"al"}, "al leila")
-        substr = dashboard._score("leila", "leila", {"leila"}, "al leila")
-        miss = dashboard._score("zzz", "zzz", {"zzz"}, "al leila")
+        exact = musiclib._score("al leila", "alleila", {"al", "leila"}, "al leila")
+        prefix = musiclib._score("al", "al", {"al"}, "al leila")
+        substr = musiclib._score("leila", "leila", {"leila"}, "al leila")
+        miss = musiclib._score("zzz", "zzz", {"zzz"}, "al leila")
         self.assertEqual(miss, 0)
         self.assertGreater(exact, prefix)
         self.assertGreater(prefix, substr)
@@ -58,7 +59,7 @@ class MusicLibrary(unittest.TestCase):
     """Local music search — reads the real music/ dir (skips if empty)."""
 
     def setUp(self):
-        self.names = dashboard._search_music("")
+        self.names = musiclib._search_music("")
         if not self.names:
             self.skipTest("no local music library present")
 
@@ -66,12 +67,12 @@ class MusicLibrary(unittest.TestCase):
         self.assertGreaterEqual(len(self.names), 1)
 
     def test_empty_query_returns_first_track(self):
-        path, _ = dashboard._match_track("")
+        path, _ = musiclib._match_track("")
         self.assertIsNotNone(path)
-        self.assertIn(path.suffix.lower(), dashboard.MUSIC_EXTS)
+        self.assertIn(path.suffix.lower(), musiclib.MUSIC_EXTS)
 
     def test_gibberish_matches_nothing(self):
-        path, names = dashboard._match_track("zzqqxnonexistent wobble")
+        path, names = musiclib._match_track("zzqqxnonexistent wobble")
         self.assertIsNone(path)
         self.assertTrue(names)   # still returns the catalogue for "did you mean"
 
@@ -102,6 +103,17 @@ class StateContract(unittest.TestCase):
             self.assertEqual(len(d["rgb"]), 3)
             for k in ("caption", "subtitle", "board", "animated"):
                 self.assertIn(k, d)
+
+    def test_tool_registry_schemas_callable(self):
+        # guards against a module shadowing the registry's schemas() function
+        from server import tools as R
+        sch = R.schemas()
+        self.assertIsInstance(sch, list)
+        self.assertGreaterEqual(len(sch), 10)
+        names = {t.get("name") for t in sch}
+        self.assertIn("get_weather", names)
+        self.assertIn("play_music", names)
+        self.assertIn("web_search", names)
 
     def test_board_states_derived(self):
         from server import state

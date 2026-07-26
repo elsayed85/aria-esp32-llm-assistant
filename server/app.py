@@ -19,8 +19,6 @@ import socket
 import subprocess
 import time
 import wave
-from pathlib import Path
-
 import anthropic
 import openai
 import uvicorn
@@ -87,155 +85,13 @@ STT_LANGUAGE = cfg.server.models.stt_language
 TTS_MODEL = cfg.server.models.tts
 SYSTEM = cfg.system_prompt          # prompts/system.txt (home identity templated in)
 DEFAULT_DELIVERY = cfg.server.voice.default_delivery
-SEARCH_MUSIC_TOOL = {
-    "name": "search_music_library",
-    "description": ("Search the speaker's local music library and list what's available. Give a "
-                    "`query` — a song title, artist, or any keyword; partial and misspelled is fine "
-                    "— to find matching songs, or omit it to list the whole library. Returns the "
-                    "exact song names, which you then pass to play_music. Use this whenever the user "
-                    "asks what music or songs are available, or before playing when you're not sure "
-                    "the requested song is on the device."),
-    "input_schema": {"type": "object",
-                     "properties": {"query": {"type": "string",
-                        "description": "Title, artist, or keyword to search. Optional — omit to list all songs."}},
-                     "required": []},
-}
-PLAY_MUSIC_TOOL = {
-    "name": "play_music",
-    "description": ("Play one specific song from the speaker's local music library. Pass the song "
-                    "name in `track` (matched loosely against titles/filenames); omit `track` to just "
-                    "play something. If you're not sure the song is on the device, call "
-                    "search_music_library first to get exact names. The device plays one thing at a "
-                    "time; if it's busy or offline you'll be told. On a miss you get the list of "
-                    "available tracks, so you can offer those instead."),
-    "input_schema": {"type": "object",
-                     "properties": {"track": {"type": "string",
-                                              "description": "Song name to play (optional)."}},
-                     "required": []},
-}
-PLAY_PLAYLIST_TOOL = {
-    "name": "play_playlist",
-    "description": ("Queue several songs from the local library and play them back to back. Use for "
-                    "'play all my music', 'shuffle everything', or 'play everything by <artist>'. "
-                    "`filter` is an artist or keyword to pick songs (omit for the whole library); set "
-                    "`shuffle` true for random order. Adds to the current queue if music is playing."),
-    "input_schema": {"type": "object",
-                     "properties": {
-                         "filter": {"type": "string",
-                                    "description": "Artist or keyword to select songs. Optional — omit for all."},
-                         "shuffle": {"type": "boolean", "description": "Play in random order."}},
-                     "required": []},
-}
-MUSIC_CONTROL_TOOL = {
-    "name": "music_control",
-    "description": ("Control music already playing on the speaker: skip to the next track, go to the "
-                    "previous one, pause, resume, stop it entirely, toggle shuffle, or toggle 'repeat' "
-                    "(continuous play — keep music going vs. stop after the queue). Use for 'next', "
-                    "'skip', 'pause the music', 'resume', 'stop', 'shuffle', or 'keep playing'/'stop after this'."),
-    "input_schema": {"type": "object",
-                     "properties": {"action": {"type": "string",
-                        "enum": ["next", "previous", "pause", "resume", "stop", "shuffle", "repeat"]}},
-                     "required": ["action"]},
-}
-ADD_MUSIC_TOOL = {
-    "name": "add_to_library",
-    "description": ("Download a song from the internet into the device's local music library so it "
-                    "can be played. Give the title and artist in `query`. Use this when the user asks "
-                    "to add or download a song that search_music_library couldn't find. It takes a few "
-                    "seconds; once done, play it with play_music."),
-    "input_schema": {"type": "object",
-                     "properties": {"query": {"type": "string",
-                        "description": "Song and artist to fetch, e.g. 'Amr Diab Tamally Maak'."}},
-                     "required": ["query"]},
-}
+# Tool schemas + mood-light colours live in server/tools/defs.py (named defs, not
+# schemas, so it doesn't shadow the registry's schemas() function on server.tools).
+from server.tools.defs import (SEARCH_MUSIC_TOOL, PLAY_MUSIC_TOOL, PLAY_PLAYLIST_TOOL,  # noqa: E402
+                               MUSIC_CONTROL_TOOL, ADD_MUSIC_TOOL, COLORS, DEVICE_TOOLS)
 CONNECT_LINE = cfg.server.voice.connect_line
 DISCONNECT_LINE = cfg.server.voice.disconnect_line
 
-# Anthropic native server tool — runs on Anthropic's side, results come back in the
-# same response (may end with stop_reason "pause_turn", handled in _claude).
-# web_search lives in server/tools/web.py (registered there). Mood-light colours:
-# Named colours for the mood-light tool. Needs firmware v3 (MOOD/MOODOFF/BRIGHT) on
-# the board — the current firmware's idle animation overwrites a plain LED within 40ms.
-COLORS = {
-    "off": (0, 0, 0), "white": (255, 255, 255), "warm": (255, 140, 40),
-    "candle": (255, 110, 20), "red": (255, 0, 0), "orange": (255, 90, 0),
-    "amber": (255, 160, 0), "yellow": (255, 210, 0), "lime": (160, 220, 0),
-    "green": (0, 220, 60), "mint": (120, 240, 170), "cyan": (0, 200, 200),
-    "teal": (0, 160, 150), "blue": (0, 90, 255), "sky": (60, 170, 255),
-    "purple": (150, 40, 255), "violet": (140, 90, 250), "magenta": (240, 0, 200),
-    "pink": (255, 90, 170),
-}
-
-DEVICE_TOOLS = [
-    {"name": "set_light",
-     "description": "Set the physical device's mood light to a colour (e.g. warm, blue, red, "
-                    "pink, green), 'off', or 'rainbow' for the default rotating animation. "
-                    "Optionally also set brightness 0-100.",
-     "input_schema": {"type": "object", "properties": {
-         "color": {"type": "string", "description": "Colour name, 'off', or 'rainbow'."},
-         "brightness": {"type": "integer", "description": "Optional ring brightness 0-100."}},
-         "required": ["color"]}},
-    {"name": "set_brightness",
-     "description": "Set the device's LED ring brightness, 0 (off) to 100 (full).",
-     "input_schema": {"type": "object",
-                      "properties": {"level": {"type": "integer"}}, "required": ["level"]}},
-    {"name": "set_volume",
-     "description": "Set the device's speaker volume, 0 to 100.",
-     "input_schema": {"type": "object",
-                      "properties": {"level": {"type": "integer"}}, "required": ["level"]}},
-    {"name": "chime",
-     "description": "Play a short chime/beep on the device.",
-     "input_schema": {"type": "object", "properties": {
-         "style": {"type": "string", "enum": ["ding", "success", "alert", "alarm"]}},
-         "required": []}},
-    {"name": "speak_text",
-     "description": "Speak a phrase out loud on the device in ANY language using a natural Gemini "
-                    "voice — Arabic, German, French, Japanese, and more. Provide 'text' already "
-                    "written in the target language (you do the translating; the voice just reads "
-                    "it). Use this whenever the user asks you to say, speak, or pronounce something "
-                    "in another language, or wants it in a different voice. It plays right after "
-                    "your spoken reply.",
-     "input_schema": {"type": "object", "properties": {
-         "text": {"type": "string", "description": "Exact words to speak, in the target language."},
-         "voice": {"type": "string", "description": "Optional Gemini voice: Kore, Puck, Charon, "
-                   "Zephyr, Aoede, Fenrir, Leda, Orus, Callirrhoe."},
-         "style": {"type": "string", "description": "Optional delivery note, e.g. 'cheerful', "
-                   "'slow and clear'."}},
-         "required": ["text"]}},
-    {"name": "set_timer",
-     "description": "Start a countdown timer; the device beeps and announces it when done.",
-     "input_schema": {"type": "object", "properties": {
-         "minutes": {"type": "integer"}, "seconds": {"type": "integer"},
-         "label": {"type": "string", "description": "Optional name, e.g. 'pasta'."}},
-         "required": []}},
-    {"name": "set_alarm",
-     "description": "Set an alarm for a clock time today or tomorrow; the device alerts then.",
-     "input_schema": {"type": "object", "properties": {
-         "at": {"type": "string", "description": "Time like '07:30' or '6:45 pm'."},
-         "label": {"type": "string"}}, "required": ["at"]}},
-    {"name": "set_reminder",
-     "description": "Set a spoken reminder, either in N minutes or at a clock time.",
-     "input_schema": {"type": "object", "properties": {
-         "text": {"type": "string", "description": "What to remind about."},
-         "in_minutes": {"type": "integer"},
-         "at": {"type": "string", "description": "Time like '18:00'."}},
-         "required": ["text"]}},
-    {"name": "list_alerts",
-     "description": "List the pending timers, alarms, and reminders.",
-     "input_schema": {"type": "object", "properties": {}, "required": []}},
-    {"name": "cancel_alert",
-     "description": "Cancel a timer/alarm/reminder by its number or label, or 'all'.",
-     "input_schema": {"type": "object",
-                      "properties": {"which": {"type": "string"}}, "required": ["which"]}},
-    {"name": "end_call",
-     "description": "End the current hands-free call and hang up. Use this when the user asks "
-                    "to hang up, end the call, stop, or says goodbye — AND proactively, on your "
-                    "own, when the conversation has clearly wrapped up and there is nothing more "
-                    "to discuss (e.g. after a closing 'thanks, that's all' or once the task is "
-                    "done). Keep your spoken reply a short, natural sign-off; the device plays it "
-                    "and then hangs up. Only works during an active call; harmless otherwise.",
-     "input_schema": {"type": "object", "properties": {}, "required": []}},
-]
 
 # The tool list handed to Claude is now tool_registry.schemas() (availability-gated);
 # device/music/scheduler/speech tools are registered near the bottom of this file,
@@ -412,132 +268,10 @@ def _transcribe(wav):
     return text
 
 
-# ---------- local music library (drop audio files in music/ or assets/) ----------
-MUSIC_DIRS = [ROOT / "music", ROOT / "assets"]
-MUSIC_EXTS = {".mp3", ".m4a", ".aac", ".wav", ".aiff", ".aif", ".caf", ".mp4"}
-
-
-def _norm(s):
-    return re.sub(r"[^a-z0-9]+", " ", s.lower()).strip()
-
-
-def _pretty(stem):
-    return re.sub(r"\s+", " ", re.sub(r"[_\-]+", " ", stem)).strip()
-
-
-def _display_name(p):
-    """Human name for a track: 'Artist - Title' from tags, else the tidied filename."""
-    if music_meta is not None:
-        try:
-            return music_meta.name_for(p)
-        except Exception:
-            pass
-    return _pretty(p.stem)
-
-
-def _track_index():
-    """[(Path, display_name, search_blob)] over music/ then assets/, deduped by stem.
-    search_blob folds in filename + tag artist/title/album so search matches either."""
-    seen, out = set(), []
-    for d in MUSIC_DIRS:
-        if d.exists():
-            for p in sorted(d.iterdir()):
-                if p.suffix.lower() in MUSIC_EXTS:
-                    key = _norm(p.stem)
-                    if key in seen:
-                        continue
-                    seen.add(key)
-                    name, blob = _pretty(p.stem), p.stem
-                    if music_meta is not None:
-                        try:
-                            m = music_meta.read(p)
-                            name = m["name"]
-                            blob = " ".join(x for x in (p.stem, m["artist"], m["title"], m["album"]) if x)
-                        except Exception:
-                            pass
-                    out.append((p, name, _norm(blob)))
-    return out
-
-
-def _music_catalog():
-    """Truthy iff there's any music (kept for the 'is the library empty?' checks)."""
-    return {blob: p for p, _, blob in _track_index()}
-
-
-def _score(q, qsq, qt, blob):
-    s = 0
-    if q == blob:                    s = 100      # exact
-    elif blob.startswith(q):         s = 90       # prefix
-    elif q in blob:                  s = 75       # substring
-    elif qsq and (qsq in blob.replace(" ", "") or blob.replace(" ", "") in qsq):  s = 60
-    return s + 12 * len(qt & set(blob.split()))   # + shared words
-
-
-def _match_track(query):
-    """Resolve a spoken song name to a file. Returns (Path|None, [display names])."""
-    idx = _track_index()
-    names = [n for _, n, _ in idx]
-    if not idx:
-        return None, names
-    q = _norm(query)
-    if not q:                                     # no name -> just play the first track
-        return idx[0][0], names
-    best, score = None, 0
-    for p, _, blob in idx:
-        s = _score(q, q.replace(" ", ""), set(q.split()), blob)
-        if s > score:
-            best, score = p, s
-    return (best if score else None), names
-
-
-def _search_tracks(query, limit=15):
-    """Ranked search over the local library; returns [(Path, display_name)], best first.
-    An empty query lists the whole library alphabetically."""
-    idx = _track_index()
-    if not idx:
-        return []
-    q = _norm(query)
-    if not q:
-        return [(p, n) for p, n, _ in sorted(idx, key=lambda t: t[1].lower())][:limit]
-    qsq, qt = q.replace(" ", ""), set(q.split())
-    scored = [(_score(q, qsq, qt, blob), p, n) for p, n, blob in idx]
-    scored = [t for t in scored if t[0] > 0]
-    scored.sort(key=lambda t: (-t[0], t[2].lower()))
-    return [(p, n) for _, p, n in scored[:limit]]
-
-
-def _search_music(query, limit=15):
-    """Display names only (for the search tool + 'available tracks' messages)."""
-    return [name for _, name in _search_tracks(query, limit)]
-
-
-def _download_song(query):
-    """Fetch the best audio match for `query` into music/ via yt-dlp and return its Path.
-    Prefers m4a/mp4 so afconvert can decode it without ffmpeg. Blocking — call off-loop.
-
-    NOTE: YouTube's anti-bot may reject anonymous requests ("page needs to be reloaded" /
-    "requested format is not available"). Drop a Netscape cookies export at music/cookies.txt
-    (from a logged-in browser) to get past it — we pick it up automatically."""
-    outdir = ROOT / "music"
-    outdir.mkdir(exist_ok=True)
-    opts = {
-        "format": "bestaudio[ext=m4a]/bestaudio[acodec^=mp4a]/bestaudio/best",
-        "outtmpl": str(outdir / "%(title)s.%(ext)s"),
-        "noplaylist": True,
-        "default_search": "ytsearch1",
-        "quiet": True,
-        "no_warnings": True,
-        "postprocessors": [],            # no ffmpeg on this box — take the container as-is
-        "extractor_args": {"youtube": {"player_client": ["ios", "android", "web"]}},
-    }
-    cookies = outdir / "cookies.txt"
-    if cookies.exists():
-        opts["cookiefile"] = str(cookies)
-    with yt_dlp.YoutubeDL(opts) as ydl:
-        info = ydl.extract_info(query, download=True)
-        if info.get("entries"):
-            info = info["entries"][0]
-        return Path(ydl.prepare_filename(info))
+# ---------- local music library (server/musiclib.py) ----------
+from server.musiclib import (_display_name, _download_song, _match_track,   # noqa: E402
+                             _music_catalog, _norm, _search_music, _search_tracks,
+                             _track_index)
 
 
 # ---- music tool handlers (registered into the tool registry near the bottom) ----
