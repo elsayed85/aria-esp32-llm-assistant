@@ -31,10 +31,10 @@ activate: ## Print the command to activate the venv in your shell
 
 # ---- dashboard ----
 .PHONY: dashboard dash
-dashboard dash: ## Run the Aria dashboard (venv python, auto-loads .env) and open the browser
+dashboard dash: ## Run the Aria server/dashboard (venv python, auto-loads .env) and open the browser
 	@echo "Starting dashboard at $(DASH_URL) (Ctrl-C to stop)"
 	@( sleep 2 && open $(DASH_URL) ) &
-	$(PY) dashboard.py
+	$(PY) -m server
 
 # ---- firmware / board ----
 .PHONY: deploy redeploy
