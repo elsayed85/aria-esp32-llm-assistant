@@ -89,6 +89,36 @@ class AgentTools(unittest.TestCase):
         self.assertIn(agent_tools.HOME["label"], out)
 
 
+class StateContract(unittest.TestCase):
+    """The single source of truth for UI state (server/state.py)."""
+
+    def test_contract_is_json_able_and_complete(self):
+        from server import state
+        c = state.contract()
+        for name in ("idle", "listening", "thinking", "tool", "speaking",
+                     "music", "connecting", "success", "error"):
+            self.assertIn(name, c)
+            d = c[name]
+            self.assertEqual(len(d["rgb"]), 3)
+            for k in ("caption", "subtitle", "board", "animated"):
+                self.assertIn(k, d)
+
+    def test_board_states_derived(self):
+        from server import state
+        self.assertIn("thinking", state.BOARD_STATES)   # forwarded to the device ring
+        self.assertNotIn("speaking", state.BOARD_STATES)  # board-driven reactive gradient
+        self.assertNotIn("music", state.BOARD_STATES)
+
+    def test_apply_tracks_current(self):
+        from server import state
+        state._apply("thinking")
+        self.assertEqual(state.current(), "thinking")
+        self.assertLess(state.age(), 5)
+        self.assertEqual(state.stuck_limit(), 45.0)
+        state._apply("idle")            # leave it as it started
+        self.assertEqual(state.current(), "idle")
+
+
 class AppBoot(unittest.TestCase):
     """FastAPI app boots and the WS replays the current state on connect.
 
@@ -125,7 +155,7 @@ class AppBoot(unittest.TestCase):
                         break
                 self.assertIn("info", seen)
                 self.assertIn("state", seen)
-                self.assertEqual(seen["state"]["state"], dashboard._ui_state)
+                self.assertEqual(seen["state"]["state"], dashboard.state.current())
 
 
 if __name__ == "__main__":

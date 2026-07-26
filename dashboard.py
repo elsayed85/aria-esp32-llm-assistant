@@ -32,6 +32,8 @@ from fastapi.responses import HTMLResponse, JSONResponse, Response
 import agent_tools
 import boardctl
 from server.config import cfg   # loads .env + config/*.yaml; the single source of truth
+from server import state        # the UI state contract (single source of truth)
+from server.state import set_state, set_state_threadsafe
 
 try:
     import gemini_tts     # Gemini multilingual TTS for the speak_text tool
@@ -247,15 +249,10 @@ ALL_TOOLS = ([SEARCH_MUSIC_TOOL, PLAY_MUSIC_TOOL, PLAY_PLAYLIST_TOOL, MUSIC_CONT
 history = []          # Claude conversation memory
 clients = set()       # connected websockets
 active = {"ip": boardctl.HOST, "port": boardctl.PORT, "connected": False}
-_ui_state = "idle"    # last logical state broadcast (poller only queries when idle)
-_ui_state_since = 0.0 # when _ui_state last changed — watchdog recovers a state stuck too long
-# A short-lived state that never advances means a turn hung on the flaky board/WiFi;
-# force back to idle after this long so the caption can't stick. Per-state limits:
-# listening/connecting are always quick (a single listen maxes ~15s, and in a call each
-# listen cycles through idle so it never legitimately stays >25s); thinking/tool can be
-# slower (Claude + web search + TTS gen). speaking/music are EXCLUDED (a long reply or a
-# track is legitimately long; a hung playback self-recovers via boardctl's 20s timeouts).
-STUCK_SECS = {"listening": 25.0, "connecting": 25.0, "thinking": 45.0, "tool": 45.0}
+# Logical UI state + its whole contract (names, colours, captions, board-forward,
+# auto-revert, watchdog limits) live in server/state.py — the single source of truth
+# shared with the browser (window.__STATES__) and firmware. Drive it with set_state /
+# set_state_threadsafe; read it with state.current()/age()/stuck_limit().
 last_status = {}      # most recent board telemetry, replayed to newly-connected clients
 last_rtc = {}         # most recent board clock snapshot, likewise replayed
 _alerts = {}          # id -> {"id","fire_at","label"}: pending timers/alarms/reminders
@@ -324,23 +321,6 @@ async def emit(t, **data):
             clients.discard(ws)
 
 
-_BOARD_STATES = {"idle", "thinking", "connecting", "ready", "success",
-                 "error", "disconnecting"}
-
-
-async def set_state(name):
-    # Forward the logical state to the board so its ring shows liveness (thinking
-    # comet, connecting spinner, …) and mirror it to the browser. listening/speaking
-    # are driven live on-board by do_record/do_play, so we don't override those.
-    global _ui_state, _ui_state_since
-    if name != _ui_state:
-        _ui_state_since = time.time()      # timestamp real transitions (for the stuck-state watchdog)
-    _ui_state = name
-    await emit("state", state=name)
-    if name in _BOARD_STATES:
-        await asyncio.to_thread(_board_cmd, "STATE %s" % name)
-
-
 # ---------- live telemetry poller ----------
 # The board is pull-only (it answers STATUS/RTC over TCP, it never pushes), so a
 # single server-side loop queries it and fans the result out over the WebSocket.
@@ -388,9 +368,9 @@ async def _status_loop():
         # Watchdog: a short-lived state that never advances = a turn hung on the flaky
         # board/WiFi. Force back to idle (and end a dead call) so the caption recovers
         # on its own instead of sitting on "Listening"/"Thinking" forever.
-        _stuck_limit = STUCK_SECS.get(_ui_state)
-        if _stuck_limit and (time.time() - _ui_state_since) > _stuck_limit:
-            await emit("error", msg="recovered a stuck '%s' — check the device/WiFi" % _ui_state)
+        _stuck_limit = state.stuck_limit()
+        if _stuck_limit and state.age() > _stuck_limit:
+            await emit("error", msg="recovered a stuck '%s' — check the device/WiFi" % state.current())
             if _call_active:
                 await _end_call()
             else:
@@ -401,8 +381,8 @@ async def _status_loop():
             # real state within a cycle so the caption can't get stuck showing
             # 'listening'/'speaking' when the device isn't. The browser ignores a
             # re-assert of the state it already shows, so there's no flicker.
-            await emit("state", state=_ui_state)
-            idle = _ui_state == "idle" and not _call_active and not _dispatching
+            await emit("state", state=state.current())
+            idle = state.current() == "idle" and not _call_active and not _dispatching
             if active.get("connected") and idle:
                 await _emit_status()
                 if n % RTC_EVERY == 0:
@@ -658,7 +638,7 @@ def _claude(text):
             _dbg("[CLAUDE] round %d api=%.1fs stop=%s" % (_round, time.time() - _ct, resp.stop_reason))
             if resp.stop_reason in ("pause_turn", "tool_use") and not tool_ring:
                 tool_ring = True             # first tool this turn -> hold the ring red
-                _ring_working(True)
+                set_state_threadsafe("tool")
             if resp.stop_reason == "pause_turn":          # server tool (web search) paused
                 msgs.append({"role": "assistant", "content": resp.content})
                 continue
@@ -685,12 +665,12 @@ def _claude(text):
         # actually speak, and don't persist this dead turn to memory.
         _dbg("[CLAUDE] api error: %r" % e)
         if tool_ring:
-            _ring_working(False)
+            set_state_threadsafe("thinking")
         return ("I can't reach the network right now — please try again in a moment.",
                 "apologetic and brief")
     finally:
         if tool_ring:
-            _ring_working(False)             # restore the prior mood/rainbow after tools
+            set_state_threadsafe("thinking")   # restore 'thinking' after tools finish
     history.append({"role": "user", "content": text})
     history.append({"role": "assistant", "content": reply})
     return reply, delivery
@@ -712,28 +692,6 @@ def _emit_soon(t, **data):
     if MAIN_LOOP is not None:
         try:
             asyncio.run_coroutine_threadsafe(emit(t, **data), MAIN_LOOP)
-        except Exception:
-            pass
-
-
-def _ring_working(on):
-    """Show the 'tool' state — a red comet on the device ring AND 'Using tools' on the
-    dashboard — while a tool/web-search runs, then fall back to 'thinking'. Runs on the
-    _claude worker thread, so it drives the board directly and hands the browser its
-    'state' event to the main loop (previously only the board saw tool activity, so the
-    dashboard caption stayed on 'Thinking' and looked out of sync with the device)."""
-    global _ui_state, _ui_state_since
-    state = "tool" if on else "thinking"
-    if state != _ui_state:
-        _ui_state_since = time.time()
-    _ui_state = state
-    try:
-        _board_cmd("STATE tool" if on else "STATE thinking")
-    except Exception:
-        pass
-    if MAIN_LOOP is not None:
-        try:
-            asyncio.run_coroutine_threadsafe(emit("state", state=state), MAIN_LOOP)
         except Exception:
             pass
 
@@ -1374,7 +1332,7 @@ async def _play_track(pcm, levels):
             # Resuming: a talk turn or call may have grabbed the board while we were
             # paused. Wait for it to finish before re-claiming, so music doesn't stream
             # on top of speech (half-duplex — one I2S bus).
-            while (_ui_state != "idle" or _call_active) and not _interrupt:
+            while (state.current() != "idle" or _call_active) and not _interrupt:
                 await asyncio.sleep(0.1)
             _music_paused = False
             if _interrupt:
@@ -1468,6 +1426,7 @@ async def _respond(text):
 async def _capture_loop():
     global MAIN_LOOP
     MAIN_LOOP = asyncio.get_running_loop()
+    state.configure(emit, MAIN_LOOP, _board_cmd)   # wire the state contract to the WS + board
     _load_alerts()                       # re-arm timers/alarms/reminders that outlived a restart
     asyncio.create_task(_status_loop())
     asyncio.create_task(_button_loop())
@@ -1480,9 +1439,18 @@ async def index():
 
 @app.get("/v2")
 async def index_v2():
-    # New "living orb" UI. Served fresh per request like index() so HTML edits
-    # need only a browser refresh. The old dashboard.html stays untouched at /.
-    return HTMLResponse((DIR / "dashboard_v2.html").read_text())
+    # New "living orb" UI. Served fresh per request so HTML edits need only a
+    # browser refresh. We inject window.__STATES__ (the state contract) so the UI's
+    # captions/colours/animation come from the single source of truth (server/state.py).
+    html = (DIR / "dashboard_v2.html").read_text()
+    inject = "<script>window.__STATES__=%s;</script>" % json.dumps(state.contract())
+    return HTMLResponse(html.replace("</head>", inject + "</head>", 1))
+
+
+@app.get("/api/states")
+async def api_states():
+    """The UI state contract (single source of truth) — for tooling / the states lint."""
+    return state.contract()
 
 
 @app.get("/api/alerts")
@@ -1528,7 +1496,7 @@ async def ws_endpoint(ws: WebSocket):
     await ws.send_text(json.dumps({"t": "info", "ts": time.time(), "msg": "connected to dashboard"}))
     # Replay the current UI state + call flag so a reconnect (or a tab reopened after a
     # WiFi drop) shows the real state immediately instead of defaulting to idle.
-    await ws.send_text(json.dumps({"t": "state", "ts": time.time(), "state": _ui_state}))
+    await ws.send_text(json.dumps({"t": "state", "ts": time.time(), "state": state.current()}))
     if _call_active:
         await ws.send_text(json.dumps({"t": "call", "ts": time.time(), "active": True}))
     # Replay the latest telemetry so a freshly opened tab fills its tiles at once
@@ -1788,7 +1756,7 @@ async def _button_converse():
             await set_state("error")                                # red blink (auto-reverts to idle)
             await emit("you", text="(didn't catch that — press again)")
             await asyncio.sleep(1.7)         # let the board's error blink play (auto-reverts ~1.6s)
-            if _ui_state == "error":         # then release the button-loop gate so the next press is heard
+            if state.current() == "error":   # then release the button-loop gate so the next press is heard
                 await set_state("idle")
             return
         await emit("you", text=text)
@@ -1810,7 +1778,7 @@ async def _button_reset():
     await set_state("success")     # green swell confirmation
     await emit("info", msg="🆕 new conversation — memory cleared")
     await asyncio.sleep(1.3)        # let the success swell play (board auto-reverts ~1.2s)
-    if _ui_state == "success":     # then release the button-loop gate so the next talk press is heard
+    if state.current() == "success":   # then release the button-loop gate so the next talk press is heard
         await set_state("idle")
 
 
@@ -1828,7 +1796,7 @@ async def _button_loop():
     fast_until = 0.0
     while True:
         await asyncio.sleep(0.25 if time.time() < fast_until else 0.8)
-        if _ui_state != "idle" or _call_active or _dispatching:
+        if state.current() != "idle" or _call_active or _dispatching:
             fast_until = time.time() + 10      # activity now -> poll snappily once it frees up
             continue                           # half-duplex: don't poll mid-turn
         try:
@@ -1875,6 +1843,7 @@ async def _start_call():
     active["connected"] = True
     _call_active = True
     await emit("call", active=True)          # sync the browser orb into call UI
+    await set_state("connecting")            # show 'connecting' until the first listen starts
     _call_task = asyncio.create_task(_call_loop())
     return True
 
