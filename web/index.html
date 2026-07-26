@@ -1,0 +1,150 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#04060b">
+<title>Aria</title>
+<script type="importmap">
+{ "imports": {
+  "three": "https://unpkg.com/three@0.160.0/build/three.module.js",
+  "three/addons/": "https://unpkg.com/three@0.160.0/examples/jsm/"
+}}
+</script>
+  <link rel="stylesheet" href="/assets/styles.css">
+</head>
+<body>
+<div class="bg"></div>
+<div class="aurora" id="aurora"></div>
+<canvas id="scene"></canvas>
+<canvas id="viz" hidden></canvas>
+<div class="vign"></div>
+<div id="hit" aria-label="Tap to talk"></div>
+
+<!-- ============ TOP CHROME ============ -->
+<header class="topbar chrome">
+  <div class="mark"><span class="glyph"></span><div><h1>ARIA</h1><div class="sub" id="hdrSub">voice device</div></div></div>
+  <div class="spacer"></div>
+  <span class="chip"><span class="live" id="live"></span><span id="connlabel">connecting</span></span>
+  <span class="chip click" id="ipchip" title="Click to copy IP">◉ <span id="ipval">—</span></span>
+  <button class="iconbtn" title="Transcript" onclick="openDrawer('chat')">💬</button>
+  <button class="iconbtn" title="Device & controls" onclick="openDrawer('cfg')">⚙</button>
+  <button class="iconbtn warn" title="Disconnect" onclick="disconnectDevice()">⏻</button>
+</header>
+
+<!-- ============ LIVE CAPTIONS (status pill hugs orb · subtitle sits low) ============ -->
+<div class="cap" id="cap"><i class="dot"></i><b>Waking up<span class="dots"></span></b></div>
+<div class="speech" id="speech"></div>
+
+<!-- ============ CALL BAR ============ -->
+<div class="callbar chrome" id="callbar" hidden>
+  <button class="endcall" onclick="endCall()"><span>■</span> End call</button>
+</div>
+
+<!-- ============ NOW PLAYING ============ -->
+<div class="nowcard" id="nowcard" hidden>
+  <div class="npArt" id="npArt" hidden></div>
+  <div class="npMain">
+    <div class="npTitle" id="npTitle">—</div>
+    <div class="npSub" id="npSub"></div>
+  </div>
+  <div class="npBtns">
+    <button class="npb mini" id="npLib" onclick="toggleLib()" title="Browse your music">☰</button>
+    <button class="npb" onclick="music('previous')" title="Previous">⏮</button>
+    <button class="npb main" id="npPause" onclick="musicPause()" title="Pause / resume">❚❚</button>
+    <button class="npb" onclick="music('next')" title="Next">⏭</button>
+    <span class="npsep"></span>
+    <button class="npb mini" onclick="music('stop')" title="Stop">◼</button>
+    <button class="npb mini" id="npShuf" onclick="music('shuffle')" title="Shuffle">🔀</button>
+    <button class="npb mini" id="npRepeat" onclick="music('repeat')" title="Continuous play">🔁</button>
+    <button class="npb mini npmin" id="npMin" onclick="toggleMin()" title="Minimize / expand">–</button>
+  </div>
+</div>
+<div class="liblist" id="liblist" hidden>
+  <div class="libhead">
+    <input id="libFilter" placeholder="Search your music…" autocomplete="off" oninput="renderLib()">
+    <button class="npb mini" onclick="toggleLib(false)" title="Close">✕</button>
+  </div>
+  <div class="libactions">
+    <button onclick="playAll(false)">▶ Play all</button>
+    <button onclick="playAll(true)">🔀 Shuffle all</button>
+  </div>
+  <div class="librows" id="librows"></div>
+</div>
+
+<!-- ============ BOTTOM DOCK ============ -->
+<div class="dock chrome" id="dock">
+  <span class="hint">Tap the orb for one turn · hold for a call · <kbd>Space</kbd> too</span>
+  <button class="iconbtn" title="Type a message" onclick="toggleType()">⌨</button>
+</div>
+
+<!-- ============ COMPOSER (hidden until toggled) ============ -->
+<div class="composer-wrap" id="composerWrap" hidden>
+  <div class="composer">
+    <span class="mode" id="mode"><button data-m="ask" aria-pressed="true">Ask</button><button data-m="say">Speak</button></span>
+    <input id="composerInput" placeholder="Ask Claude anything…" autocomplete="off"
+           onkeydown="if(event.key==='Enter')sendComposer();if(event.key==='Escape')toggleType(false)">
+    <button class="send" onclick="sendComposer()" title="Send">↑</button>
+  </div>
+</div>
+
+<!-- ============ DRAWERS ============ -->
+<div class="scrim" id="scrim" onclick="closeDrawers()"></div>
+
+<aside class="drawer" id="drawerChat">
+  <div class="dhead"><h2>💬 Transcript</h2><div class="spacer"></div>
+    <button class="iconbtn" title="Clear" onclick="clearMem()">🗑</button>
+    <button class="iconbtn" title="Close" onclick="closeDrawers()">✕</button></div>
+  <div class="drawer-body"><div class="chat" id="convo"><div class="empty" id="empty">✦ Tap the orb and say hello — your conversation appears here.</div></div></div>
+</aside>
+
+<aside class="drawer" id="drawerCfg">
+  <div class="dhead"><h2>⚙ Device</h2><div class="spacer"></div>
+    <button class="iconbtn" title="Refresh" onclick="refreshAll()">⟳</button>
+    <button class="iconbtn" title="Close" onclick="closeDrawers()">✕</button></div>
+  <div class="drawer-body">
+    <div class="tiles">
+      <div class="tile"><div class="lbl">📶 Signal</div><div class="val" id="t_rssi">—</div>
+        <div class="bars" id="t_bars"><i></i><i></i><i></i><i></i></div></div>
+      <div class="tile"><div class="lbl">🧠 Free RAM</div><div class="val" id="t_mem">—</div>
+        <svg class="spark" id="sp_mem" viewBox="0 0 120 24" preserveAspectRatio="none"></svg></div>
+      <div class="tile"><div class="lbl">⏱ Uptime</div><div class="val" id="t_up">—</div><div class="foot">since boot</div></div>
+      <div class="tile"><div class="lbl">🕰 Clock</div><div class="val" id="t_rtc" style="font-size:18px">—</div><div class="foot" id="t_rtcd">on-board RTC</div></div>
+      <div class="tile" style="grid-column:1/-1"><div class="lbl">🔌 I²C devices</div>
+        <div class="val" id="t_scan" style="font-size:14px;font-weight:500;color:var(--ink-2);font-family:ui-monospace,Menlo,monospace">—</div></div>
+    </div>
+    <div class="sect-label">Controls</div>
+    <div class="grp"><span>Speaker volume</span>
+      <div class="slider"><input type="range" id="vol" min="0" max="100" value="70" oninput="sliderFill(this)" onchange="post('/api/vol',{v:+this.value})"><span class="num" id="voln">70</span></div></div>
+    <div class="grp"><span>Microphone gain</span>
+      <div class="slider"><input type="range" id="gain" min="0" max="14" value="12" oninput="sliderFill(this)" onchange="post('/api/gain',{g:+this.value})"><span class="num" id="gainn">12</span></div></div>
+    <div class="row-btns">
+      <button class="btn music" onclick="pickAudio()">♪ Play a file</button>
+      <button class="btn" onclick="post('/api/tone',{freq:880,ms:400})">🔔 Beep</button>
+      <button class="btn" onclick="scan()">🔍 Scan</button>
+    </div>
+    <input type="file" id="audioFile" accept="audio/*" style="display:none" onchange="uploadAudio(this)">
+    <div class="sect-label">Device</div>
+    <button class="btn wide" onclick="showPicker()">🔀 Switch device</button>
+    <button class="btn wide" onclick="disconnectDevice()">⏻ Disconnect</button>
+    <div class="foot" style="font-size:11px;color:var(--muted)">The orb glows a cool rainbow when idle and flows with the sound while anyone talks.</div>
+  </div>
+</aside>
+
+<!-- ============ DEVICE PICKER / BOOT ============ -->
+<div id="picker">
+  <div class="pk-card">
+    <h2>Choose your device</h2>
+    <p>Pick the Aria device to connect to.</p>
+    <div id="devlist"></div>
+    <button class="pk-connect" id="pkConnect" onclick="doConnect()" disabled>Connect</button>
+    <div class="pk-foot"><a onclick="loadDevices()">↻ Rescan devices</a></div>
+  </div>
+</div>
+
+<div id="toasts"></div>
+
+<script src="/assets/app.js"></script>
+</body>
+</html>
+

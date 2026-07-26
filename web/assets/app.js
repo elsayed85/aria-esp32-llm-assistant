@@ -1,462 +1,26 @@
-<!doctype html>
-<html lang="en" data-theme="dark">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<meta name="theme-color" content="#04060b">
-<title>Aria</title>
-<script type="importmap">
-{ "imports": {
-  "three": "https://unpkg.com/three@0.160.0/build/three.module.js",
-  "three/addons/": "https://unpkg.com/three@0.160.0/examples/jsm/"
-}}
-</script>
-<style>
-  :root{
-    color-scheme: dark;
-    --plane:#04060b; --ink:#eef3fb; --ink-2:#aeb8c9; --muted:#68727f; --accent:#6aa8ff;
-    --good:#22c55e; --warning:#f5a524; --critical:#ef4b4b;
-    --glass:rgba(255,255,255,.05); --glass-2:rgba(255,255,255,.08); --line:rgba(255,255,255,.10);
-    --line-strong:rgba(255,255,255,.2);
-    --c1:#4aa3ff; --c2:#7fd6ff; --glow:rgba(74,163,255,.55);
-    --shadow:0 30px 80px -30px rgba(0,0,0,.85), 0 2px 10px -3px rgba(0,0,0,.6);
-  }
-  *{box-sizing:border-box}
-  html,body{height:100%;margin:0}
-  body{height:100dvh;overflow:hidden;background:var(--plane);color:var(--ink);
-    font:15px/1.5 -apple-system,BlinkMacSystemFont,"SF Pro Text","Segoe UI",system-ui,sans-serif;
-    -webkit-font-smoothing:antialiased;cursor:default}
-  button{font:inherit;cursor:pointer;color:inherit}
-  ::selection{background:rgba(106,168,255,.3)}
-  ::-webkit-scrollbar{width:7px}::-webkit-scrollbar-thumb{background:var(--line);border-radius:8px}
-  [hidden]{display:none !important}
-
-  /* ---- backdrop ---- */
-  .bg{position:fixed;inset:0;z-index:-3;background:
-    radial-gradient(120% 90% at 50% 42%, rgba(20,26,42,.9), rgba(4,6,11,1) 72%)}
-  .aurora{position:fixed;inset:-25vmax;z-index:-2;pointer-events:none;filter:blur(90px);opacity:.5}
-  .aurora::before,.aurora::after{content:"";position:absolute;border-radius:50%;transition:background 1.2s ease}
-  .aurora::before{width:62vmax;height:62vmax;top:-14vmax;left:-8vmax;
-    background:radial-gradient(circle,var(--auraA,rgba(80,140,255,.4)),transparent 62%);animation:drift1 30s ease-in-out infinite}
-  .aurora::after{width:56vmax;height:56vmax;bottom:-16vmax;right:-10vmax;
-    background:radial-gradient(circle,var(--auraB,rgba(150,110,255,.38)),transparent 62%);animation:drift2 36s ease-in-out infinite}
-  @keyframes drift1{50%{transform:translate(9vmax,7vmax) scale(1.12)}}
-  @keyframes drift2{50%{transform:translate(-8vmax,-6vmax) scale(1.1)}}
-  .vign{position:fixed;inset:0;z-index:2;pointer-events:none;
-    background:radial-gradient(120% 120% at 50% 50%,transparent 55%,rgba(0,0,0,.55) 100%)}
-
-  /* ---- the model ---- */
-  #scene,#viz{position:fixed;inset:0;width:100%;height:100%;z-index:0;display:block}
-  #hit{position:fixed;inset:0;z-index:1;cursor:pointer}          /* tap anywhere on the orb to talk */
-  @media (prefers-reduced-motion: reduce){.aurora{opacity:.3}}
-
-  /* ---- chrome: auto-hiding overlays ---- */
-  .chrome{opacity:0;pointer-events:none;transition:opacity .45s ease}
-  body.active .chrome,body.ui-open .chrome{opacity:1;pointer-events:auto}
-  body.incall .callbar{opacity:1;pointer-events:auto}
-
-  .topbar{position:fixed;top:0;left:0;right:0;z-index:20;display:flex;align-items:center;gap:12px;
-    padding:16px 20px;background:linear-gradient(180deg,rgba(4,6,11,.6),transparent)}
-  .mark{display:flex;align-items:center;gap:11px}
-  .mark .glyph{width:26px;height:26px;border-radius:8px;
-    background:conic-gradient(from 210deg,var(--c1),var(--c2),#6ee7ff,var(--c1));
-    box-shadow:0 0 16px var(--glow),inset 0 0 6px rgba(255,255,255,.4);transition:background .6s}
-  .mark h1{font-size:15.5px;font-weight:600;letter-spacing:.02em;margin:0}
-  .mark .sub{font-size:11px;color:var(--muted);margin-top:-2px;text-transform:uppercase;letter-spacing:.14em}
-  .spacer{flex:1}
-  .chip{display:inline-flex;align-items:center;gap:7px;font-size:12px;color:var(--ink-2);
-    padding:6px 12px;border-radius:999px;background:var(--glass);border:1px solid var(--line);white-space:nowrap;
-    backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px)}
-  .chip.click{cursor:pointer;transition:.18s}.chip.click:hover{border-color:var(--line-strong);color:var(--ink)}
-  .live{width:8px;height:8px;border-radius:50%;background:var(--muted)}
-  .live.on{background:var(--good);box-shadow:0 0 10px rgba(34,197,94,.8);animation:beat 2.4s ease-in-out infinite}
-  .live.off{background:var(--critical);box-shadow:0 0 10px rgba(239,75,75,.7)}
-  @keyframes beat{0%,100%{opacity:1}50%{opacity:.5}}
-  .iconbtn{border:1px solid var(--line);background:var(--glass);color:var(--ink-2);border-radius:11px;
-    width:38px;height:38px;display:grid;place-items:center;font-size:15px;transition:.16s;
-    backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px)}
-  .iconbtn:hover{border-color:var(--line-strong);color:var(--ink);transform:translateY(-1px)}
-  .iconbtn.warn:hover{border-color:rgba(239,75,75,.6);color:#ffb3b3}
-
-  /* ---- live captions: a status pill that hugs the orb + a low subtitle line ---- */
-  /* status is a compact glass pill shown only while active — never bare text floating over the orb */
-  .cap{position:fixed;left:50%;bottom:18.5vh;z-index:10;
-    display:inline-flex;align-items:center;gap:9px;padding:7px 15px 7px 13px;border-radius:999px;
-    background:var(--glass);border:1px solid var(--line);
-    backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px);
-    opacity:0;transform:translate(-50%,6px);transition:opacity .35s ease,transform .35s ease;pointer-events:none}
-  .cap.show{opacity:1;transform:translate(-50%,0)}
-  /* subtitle: closed-caption style — sits low & clear of the orb, one turn at a time, soft crossfade */
-  .speech{position:fixed;left:50%;bottom:10.5vh;z-index:10;width:min(720px,90vw);
-    text-align:center;pointer-events:none;
-    font-size:clamp(17px,2.3vh,23px);font-weight:600;letter-spacing:-.01em;line-height:1.4;color:var(--ink);
-    display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden;
-    opacity:0;transform:translate(-50%,12px);transition:opacity .45s ease,transform .45s ease;
-    text-shadow:0 2px 22px rgba(0,0,0,.72),0 0 3px rgba(0,0,0,.55)}
-  .speech.show{opacity:1;transform:translate(-50%,0)}
-  .speech.you{color:var(--ink-2);font-weight:500;font-style:italic;
-    font-size:clamp(14px,1.9vh,18px)}
-  .speech:empty{display:none}
-  .cap .dot{width:7px;height:7px;border-radius:50%;flex:none;background:var(--dot,#8ab4ff);
-    color:var(--dot,#8ab4ff);box-shadow:0 0 10px 1px currentColor;animation:dotpulse 1.6s ease-in-out infinite}
-  .cap b{font-size:13px;font-weight:600;letter-spacing:.02em;color:var(--ink)}
-  .cap b .dots::after{content:"";animation:elip 1.4s steps(4,end) infinite}
-  @keyframes elip{0%{content:""}25%{content:"."}50%{content:".."}75%{content:"..."}}
-  @keyframes dotpulse{0%,100%{opacity:.5}50%{opacity:1}}
-
-  /* ---- call bar ---- */
-  .callbar{position:fixed;left:50%;transform:translateX(-50%);bottom:5.5vh;z-index:20;
-    display:flex;align-items:center;gap:12px}
-  .callbadge{display:inline-flex;align-items:center;gap:8px;padding:8px 15px;border-radius:999px;
-    border:1px solid rgba(34,197,94,.5);background:rgba(34,197,94,.12);color:#a7f3d0;font-size:12px;font-weight:600;
-    backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px)}
-  .callbadge .live{background:#22c55e;box-shadow:0 0 8px #22c55e;animation:callpulse 1.4s ease-in-out infinite}
-  @keyframes callpulse{0%,100%{opacity:.5}50%{opacity:1}}
-  .endcall{display:inline-flex;align-items:center;gap:8px;padding:9px 20px;border-radius:999px;
-    border:1px solid rgba(239,75,75,.45);background:rgba(239,75,75,.15);color:#ffb3b3;font-size:13px;font-weight:600;
-    transition:.16s;backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px)}
-  .endcall:hover{background:rgba(239,75,75,.26);border-color:rgba(239,75,75,.7)}
-  .endcall span{font-size:9px}
-
-  /* ---- bottom dock (hint + type) ---- */
-  .dock{position:fixed;left:50%;transform:translateX(-50%);bottom:5.5vh;z-index:15;
-    display:flex;align-items:center;gap:10px}
-  body.incall .dock{display:none}
-  .dock .hint{display:inline-flex;align-items:center;gap:9px;padding:9px 16px;border-radius:999px;
-    background:var(--glass);border:1px solid var(--line);color:var(--ink-2);font-size:13px;
-    backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px)}
-  .dock .hint kbd{font:inherit;font-size:11px;padding:2px 7px;border-radius:6px;background:var(--glass-2);
-    border:1px solid var(--line);color:var(--ink)}
-
-  /* ---- composer ---- */
-  .composer-wrap{position:fixed;left:50%;transform:translateX(-50%);bottom:5vh;z-index:25;width:min(680px,92vw)}
-  .composer{display:flex;gap:8px;align-items:center;background:rgba(12,16,24,.85);border:1px solid var(--line);
-    border-radius:16px;padding:6px 6px 6px 15px;box-shadow:var(--shadow);
-    backdrop-filter:blur(20px);-webkit-backdrop-filter:blur(20px)}
-  .composer:focus-within{border-color:var(--line-strong)}
-  .composer .mode{display:inline-flex;gap:2px}
-  .composer .mode button{border:0;background:transparent;color:var(--muted);font-size:11.5px;padding:6px 9px;border-radius:9px}
-  .composer .mode button[aria-pressed="true"]{color:var(--ink);background:var(--glass-2)}
-  .composer input{flex:1;background:transparent;border:0;outline:0;color:var(--ink);font-size:14.5px;min-width:40px}
-  .composer input::placeholder{color:var(--muted)}
-  .send{width:40px;height:40px;border-radius:12px;border:0;color:#04121f;font-size:16px;
-    background:linear-gradient(135deg,#8ec2ff,#6aa8ff);box-shadow:0 6px 16px -6px rgba(106,168,255,.8);
-    display:grid;place-items:center;transition:transform .12s,filter .2s}
-  .send:hover{filter:brightness(1.06)}.send:active{transform:scale(.94)}
-
-  /* ---- drawers ---- */
-  .scrim{position:fixed;inset:0;z-index:40;background:rgba(2,4,8,.5);opacity:0;pointer-events:none;transition:opacity .3s}
-  body.ui-open .scrim{opacity:1;pointer-events:auto}
-  .drawer{position:fixed;top:0;right:0;bottom:0;z-index:45;width:min(380px,92vw);transform:translateX(105%);
-    transition:transform .32s cubic-bezier(.22,.8,.24,1);background:linear-gradient(180deg,rgba(12,15,23,.96),rgba(8,10,16,.96));
-    border-left:1px solid var(--line);box-shadow:-30px 0 80px -30px rgba(0,0,0,.8);
-    backdrop-filter:blur(24px);-webkit-backdrop-filter:blur(24px);display:flex;flex-direction:column;
-    padding:18px;gap:14px;overflow:hidden}
-  .drawer.open{transform:none}
-  .drawer .dhead{display:flex;align-items:center;gap:10px;flex:0 0 auto}
-  .drawer .dhead h2{margin:0;font-size:13px;text-transform:uppercase;letter-spacing:.1em;color:var(--muted)}
-  .drawer .dhead .spacer{flex:1}
-  .drawer-body{flex:1;min-height:0;overflow:auto;display:flex;flex-direction:column;gap:14px;padding-right:2px}
-
-  /* chat */
-  .chat{display:flex;flex-direction:column;gap:12px}
-  .chat .empty{margin:auto;color:var(--muted);text-align:center;font-size:13px;opacity:.8;padding:30px 10px}
-  .row{display:flex;gap:9px;align-items:flex-end;animation:pop .28s cubic-bezier(.2,.8,.2,1)}
-  .row.you{flex-direction:row-reverse}
-  @keyframes pop{from{opacity:0;transform:translateY(8px)}}
-  .av{width:24px;height:24px;border-radius:50%;flex:0 0 auto;display:grid;place-items:center;font-size:11px;font-weight:600}
-  .av.a{background:conic-gradient(from 210deg,#8f7bff,#f0abfc,#6aa8ff,#8f7bff);color:#0b0620}
-  .av.u{background:linear-gradient(135deg,#3d6fd6,#5a8ff0);color:#fff}
-  .bub{max-width:80%;padding:9px 13px;border-radius:15px;font-size:14px;line-height:1.5;word-wrap:break-word}
-  .you .bub{background:linear-gradient(135deg,#3d6fd6,#5a8ff0);color:#fff;border-bottom-right-radius:5px}
-  .aria .bub{background:var(--glass-2);border:1px solid var(--line);border-bottom-left-radius:5px}
-  .row.typing .bub{display:flex;gap:5px;align-items:center;padding:13px}
-  .row.typing i{width:6px;height:6px;border-radius:50%;background:var(--ink-2);opacity:.6;animation:blink 1.2s infinite}
-  .row.typing i:nth-child(2){animation-delay:.2s}.row.typing i:nth-child(3){animation-delay:.4s}
-  @keyframes blink{0%,60%,100%{opacity:.25;transform:translateY(0)}30%{opacity:1;transform:translateY(-3px)}}
-
-  /* settings tiles + controls */
-  .tiles{display:grid;grid-template-columns:1fr 1fr;gap:10px}
-  .tile{background:var(--glass);border:1px solid var(--line);border-radius:13px;padding:11px 12px;overflow:hidden}
-  .tile .lbl{font-size:11px;color:var(--muted);display:flex;align-items:center;gap:6px}
-  .tile .val{font-size:20px;font-weight:600;letter-spacing:-.02em;margin-top:4px;line-height:1.1}
-  .tile .val small{font-size:12px;font-weight:500;color:var(--ink-2)}
-  .tile .foot{font-size:11px;color:var(--muted);margin-top:3px}
-  .bars{display:flex;align-items:flex-end;gap:3px;height:18px;margin-top:6px}
-  .bars i{width:5px;border-radius:2px;background:var(--line-strong)}.bars i.on{background:var(--sig,#22c55e)}
-  .bars i:nth-child(1){height:35%}.bars i:nth-child(2){height:55%}.bars i:nth-child(3){height:78%}.bars i:nth-child(4){height:100%}
-  .spark{margin-top:6px;width:100%;height:24px;display:block}
-  .grp{display:flex;flex-direction:column;gap:8px}.grp>span{font-size:12px;color:var(--ink-2)}
-  .slider{display:flex;align-items:center;gap:10px}
-  .slider input[type=range]{flex:1;-webkit-appearance:none;height:6px;border-radius:6px;
-    background:linear-gradient(90deg,var(--accent) var(--p,70%),var(--line) var(--p,70%));outline:0}
-  .slider input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;width:16px;height:16px;border-radius:50%;
-    background:#fff;box-shadow:0 2px 8px rgba(0,0,0,.5);cursor:pointer}
-  .slider .num{width:38px;text-align:right;font-variant-numeric:tabular-nums;color:var(--ink-2);font-size:13px}
-  .row-btns{display:flex;gap:8px;flex-wrap:wrap}
-  .btn{border:1px solid var(--line);background:var(--glass);color:var(--ink);border-radius:10px;padding:8px 12px;font-size:13px;transition:.16s}
-  .btn:hover{border-color:var(--line-strong);background:var(--glass-2)}
-  .btn.music{background:linear-gradient(135deg,rgba(167,139,250,.25),rgba(106,168,255,.2));border-color:rgba(167,139,250,.4)}
-  .btn.wide{width:100%;justify-content:center;display:flex}
-  .sect-label{font-size:11px;text-transform:uppercase;letter-spacing:.1em;color:var(--muted);margin:2px 0 -4px}
-
-  /* ---- device picker / boot ---- */
-  #picker{position:fixed;inset:0;z-index:60;display:flex;align-items:center;justify-content:center;padding:24px;
-    background:radial-gradient(120% 90% at 50% 40%,rgba(10,14,24,.6),rgba(4,6,11,.85));
-    backdrop-filter:blur(6px);-webkit-backdrop-filter:blur(6px);transition:opacity .4s}
-  #picker.hidden{opacity:0;pointer-events:none}
-  .pk-card{width:min(440px,94vw);text-align:center;animation:pop .4s ease}
-  .pk-card h2{margin:0 0 4px;font-size:22px;letter-spacing:-.02em;font-weight:600}
-  .pk-card p{margin:0 0 22px;color:var(--muted);font-size:13.5px}
-  #devlist{display:flex;flex-direction:column;gap:10px;margin-bottom:20px;text-align:left}
-  .dev{display:flex;align-items:center;gap:13px;padding:13px 15px;border:1px solid var(--line);border-radius:14px;
-    background:var(--glass);cursor:pointer;transition:.16s;backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px)}
-  .dev:hover{border-color:var(--line-strong)}
-  .dev.sel{border-color:var(--accent);background:rgba(106,168,255,.12);box-shadow:0 0 0 1px var(--accent) inset}
-  .dev.disabled{opacity:.5;cursor:not-allowed}
-  .dev-ic{width:40px;height:40px;border-radius:11px;background:var(--glass-2);display:grid;place-items:center;font-size:18px;flex:0 0 auto}
-  .dev-main{flex:1;min-width:0}.dev-name{font-size:14.5px;font-weight:600}
-  .dev-addr{font-size:12px;color:var(--muted);font-family:ui-monospace,Menlo,monospace;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-  .dev-st{font-size:12px;color:var(--muted);display:flex;align-items:center;gap:6px;flex:0 0 auto}
-  .dev-st .dot{width:7px;height:7px;border-radius:50%;background:var(--good);box-shadow:0 0 8px rgba(34,197,94,.8)}
-  .dev.off .dev-st{color:var(--muted)}.dev.off .dev-st .dot{background:var(--muted);box-shadow:none}
-  .pk-connect{width:100%;padding:15px;border-radius:14px;border:0;color:#04121f;font-size:15.5px;font-weight:650;
-    background:linear-gradient(135deg,#8ec2ff,#6aa8ff);box-shadow:0 12px 30px -10px rgba(106,168,255,.7);transition:.15s}
-  .pk-connect:hover{filter:brightness(1.05)}.pk-connect:active{transform:scale(.98)}
-  .pk-connect:disabled{opacity:.45;cursor:not-allowed;filter:grayscale(.3)}
-  .pk-foot{margin-top:14px;font-size:11.5px;color:var(--muted)}
-  .pk-foot a{color:var(--accent);cursor:pointer;text-decoration:none}
-
-  /* ---- toasts ---- */
-  #toasts{position:fixed;bottom:18px;left:50%;transform:translateX(-50%);z-index:70;display:flex;flex-direction:column;gap:8px;align-items:center;pointer-events:none}
-  .toast{background:rgba(20,10,10,.92);border:1px solid var(--critical);color:#ffd9d9;padding:9px 15px;border-radius:11px;
-    font-size:13px;box-shadow:var(--shadow);animation:pop .3s ease;max-width:90vw;
-    backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px)}
-  /* ---- now-playing card: compact glassy pill, draggable, cover-only-if-present ---- */
-  .nowcard{position:fixed;top:16px;left:50%;transform:translateX(-50%);z-index:30;
-    display:flex;gap:11px;align-items:center;padding:8px 11px;border-radius:16px;
-    width:max-content;max-width:min(360px,92vw);overflow:hidden;user-select:none;-webkit-user-select:none;
-    background:linear-gradient(180deg,rgba(34,40,58,.72),rgba(12,16,24,.80));
-    backdrop-filter:blur(22px) saturate(1.4);-webkit-backdrop-filter:blur(22px) saturate(1.4);
-    border:1px solid rgba(255,255,255,.12);
-    box-shadow:0 18px 50px -14px rgba(0,0,0,.65), inset 0 1px 0 rgba(255,255,255,.10)}
-  .nowcard[hidden]{display:none}
-  .nowcard::after{content:"";position:absolute;left:0;bottom:0;height:2px;width:var(--np,0%);
-    background:linear-gradient(90deg,#7cc0ff,#b79bff);box-shadow:0 0 8px rgba(150,170,255,.75);
-    transition:width .25s linear;border-radius:0 2px 2px 0}
-  .nowcard .npArt{width:40px;height:40px;border-radius:10px;flex:none;background:center/cover no-repeat;
-    box-shadow:0 4px 14px rgba(0,0,0,.5),inset 0 0 0 1px rgba(255,255,255,.08)}
-  .nowcard .npArt[hidden]{display:none}
-  .nowcard .npMain{min-width:0;max-width:150px;line-height:1.25}
-  .nowcard .npTitle{font-weight:600;font-size:12.5px;letter-spacing:-.01em;color:var(--ink);
-    white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-  .nowcard .npSub{font-size:10.5px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-top:1px}
-  .nowcard .npBtns{display:flex;align-items:center;gap:4px;margin-left:2px}
-  .nowcard .npb{display:grid;place-items:center;width:28px;height:28px;border-radius:50%;padding:0;
-    border:1px solid rgba(255,255,255,.10);background:rgba(255,255,255,.06);color:var(--ink);
-    font-size:11.5px;line-height:1;cursor:pointer;transition:transform .14s,background .14s,box-shadow .14s}
-  .nowcard .npb:hover{background:rgba(255,255,255,.17);border-color:rgba(255,255,255,.28);transform:translateY(-1px)}
-  .nowcard .npb:active{transform:scale(.92)}
-  .nowcard .npb.main{width:34px;height:34px;font-size:12.5px;color:#0a0d16;border-color:transparent;
-    background:linear-gradient(180deg,#c3d7ff,#8bb0ff);box-shadow:0 5px 16px -3px rgba(120,150,255,.7)}
-  .nowcard .npb.main:hover{background:linear-gradient(180deg,#d6e4ff,#9dc0ff);transform:translateY(-1px)}
-  .nowcard .npb.mini{width:24px;height:24px;font-size:10px;background:rgba(255,255,255,.05);color:rgba(255,255,255,.7)}
-  .nowcard .npb.mini.on{background:rgba(150,120,255,.45);border-color:rgba(175,145,255,.8);color:#fff;
-    box-shadow:0 0 12px rgba(150,120,255,.55)}
-  .nowcard .npsep{width:1px;height:16px;background:rgba(255,255,255,.13);margin:0 2px;flex:none}
-  .nowcard .npmin{font-size:13px}
-  /* smooth morph between shapes/positions — but never lag the live drag */
-  .nowcard{transition:width .3s cubic-bezier(.22,1,.36,1),height .3s cubic-bezier(.22,1,.36,1),
-    left .32s cubic-bezier(.22,1,.36,1),top .32s cubic-bezier(.22,1,.36,1),
-    transform .32s cubic-bezier(.22,1,.36,1),padding .22s ease,border-radius .22s ease}
-  .nowcard.dragging{transition:none}
-  /* docked on the left/right edge -> stand up into a slim vertical remote */
-  .nowcard[data-dock="left"],.nowcard[data-dock="right"]{flex-direction:column;gap:8px;padding:10px 8px;max-width:none}
-  .nowcard[data-dock="left"] .npMain,.nowcard[data-dock="right"] .npMain{display:none}
-  .nowcard[data-dock="left"] .npBtns,.nowcard[data-dock="right"] .npBtns{flex-direction:column;margin:0;gap:5px}
-  .nowcard[data-dock="left"] .npsep,.nowcard[data-dock="right"] .npsep{width:16px;height:1px;margin:2px 0}
-  .nowcard[data-dock="left"]::after{top:0;left:0;bottom:auto;width:2px;height:var(--np,0%);transition:height .25s linear}
-  .nowcard[data-dock="right"]::after{top:0;right:0;left:auto;bottom:auto;width:2px;height:var(--np,0%);transition:height .25s linear}
-  /* library browser popover */
-  .liblist{position:fixed;top:64px;left:50%;transform:translateX(-50%);z-index:31;width:min(360px,92vw);
-    max-height:min(56vh,460px);display:flex;flex-direction:column;overflow:hidden;border-radius:16px;
-    background:linear-gradient(180deg,rgba(30,36,52,.86),rgba(10,13,20,.9));
-    backdrop-filter:blur(24px) saturate(1.4);-webkit-backdrop-filter:blur(24px) saturate(1.4);
-    border:1px solid rgba(255,255,255,.13);box-shadow:0 24px 60px -16px rgba(0,0,0,.7)}
-  .liblist[hidden]{display:none}
-  .liblist .libhead{display:flex;gap:8px;align-items:center;padding:10px 10px 6px}
-  .liblist .libhead input{flex:1;background:rgba(255,255,255,.06);border:1px solid rgba(255,255,255,.1);
-    border-radius:10px;padding:8px 11px;color:var(--ink);font:inherit;font-size:12.5px;outline:none}
-  .liblist .libhead input:focus{border-color:rgba(140,170,255,.6)}
-  .liblist .libactions{display:flex;gap:8px;padding:0 10px 8px}
-  .liblist .libactions button{flex:1;border:1px solid rgba(255,255,255,.12);background:rgba(255,255,255,.06);
-    color:var(--ink);border-radius:10px;padding:8px;font-size:12px;cursor:pointer;transition:.15s}
-  .liblist .libactions button:hover{background:rgba(150,120,255,.28);border-color:rgba(170,140,255,.6)}
-  .liblist .librows{overflow-y:auto;padding:4px 6px 8px}
-  .liblist .librow{display:flex;gap:9px;align-items:center;width:100%;text-align:left;border:0;background:transparent;
-    color:var(--ink);padding:9px 10px;border-radius:9px;font:inherit;font-size:12.5px;cursor:pointer;transition:.12s}
-  .liblist .librow:hover{background:rgba(255,255,255,.09)}
-  .liblist .librow .li{color:#8ab4ff;font-size:11px}
-  .liblist .librow .lt{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-  .liblist .libempty{padding:16px;text-align:center;color:var(--muted);font-size:12px}
-  /* minimized -> tiny bubble: cover-or-nothing + play/pause + expand */
-  .nowcard[data-min="1"]{max-width:none;padding:6px;gap:6px}
-  .nowcard[data-min="1"] .npMain,
-  .nowcard[data-min="1"] .npb:not(.main):not(.npmin),
-  .nowcard[data-min="1"] .npsep{display:none}
-</style>
-</head>
-<body>
-<div class="bg"></div>
-<div class="aurora" id="aurora"></div>
-<canvas id="scene"></canvas>
-<canvas id="viz" hidden></canvas>
-<div class="vign"></div>
-<div id="hit" aria-label="Tap to talk"></div>
-
-<!-- ============ TOP CHROME ============ -->
-<header class="topbar chrome">
-  <div class="mark"><span class="glyph"></span><div><h1>ARIA</h1><div class="sub" id="hdrSub">voice device</div></div></div>
-  <div class="spacer"></div>
-  <span class="chip"><span class="live" id="live"></span><span id="connlabel">connecting</span></span>
-  <span class="chip click" id="ipchip" title="Click to copy IP">◉ <span id="ipval">—</span></span>
-  <button class="iconbtn" title="Transcript" onclick="openDrawer('chat')">💬</button>
-  <button class="iconbtn" title="Device & controls" onclick="openDrawer('cfg')">⚙</button>
-  <button class="iconbtn warn" title="Disconnect" onclick="disconnectDevice()">⏻</button>
-</header>
-
-<!-- ============ LIVE CAPTIONS (status pill hugs orb · subtitle sits low) ============ -->
-<div class="cap" id="cap"><i class="dot"></i><b>Waking up<span class="dots"></span></b></div>
-<div class="speech" id="speech"></div>
-
-<!-- ============ CALL BAR ============ -->
-<div class="callbar chrome" id="callbar" hidden>
-  <button class="endcall" onclick="endCall()"><span>■</span> End call</button>
-</div>
-
-<!-- ============ NOW PLAYING ============ -->
-<div class="nowcard" id="nowcard" hidden>
-  <div class="npArt" id="npArt" hidden></div>
-  <div class="npMain">
-    <div class="npTitle" id="npTitle">—</div>
-    <div class="npSub" id="npSub"></div>
-  </div>
-  <div class="npBtns">
-    <button class="npb mini" id="npLib" onclick="toggleLib()" title="Browse your music">☰</button>
-    <button class="npb" onclick="music('previous')" title="Previous">⏮</button>
-    <button class="npb main" id="npPause" onclick="musicPause()" title="Pause / resume">❚❚</button>
-    <button class="npb" onclick="music('next')" title="Next">⏭</button>
-    <span class="npsep"></span>
-    <button class="npb mini" onclick="music('stop')" title="Stop">◼</button>
-    <button class="npb mini" id="npShuf" onclick="music('shuffle')" title="Shuffle">🔀</button>
-    <button class="npb mini" id="npRepeat" onclick="music('repeat')" title="Continuous play">🔁</button>
-    <button class="npb mini npmin" id="npMin" onclick="toggleMin()" title="Minimize / expand">–</button>
-  </div>
-</div>
-<div class="liblist" id="liblist" hidden>
-  <div class="libhead">
-    <input id="libFilter" placeholder="Search your music…" autocomplete="off" oninput="renderLib()">
-    <button class="npb mini" onclick="toggleLib(false)" title="Close">✕</button>
-  </div>
-  <div class="libactions">
-    <button onclick="playAll(false)">▶ Play all</button>
-    <button onclick="playAll(true)">🔀 Shuffle all</button>
-  </div>
-  <div class="librows" id="librows"></div>
-</div>
-
-<!-- ============ BOTTOM DOCK ============ -->
-<div class="dock chrome" id="dock">
-  <span class="hint">Tap the orb for one turn · hold for a call · <kbd>Space</kbd> too</span>
-  <button class="iconbtn" title="Type a message" onclick="toggleType()">⌨</button>
-</div>
-
-<!-- ============ COMPOSER (hidden until toggled) ============ -->
-<div class="composer-wrap" id="composerWrap" hidden>
-  <div class="composer">
-    <span class="mode" id="mode"><button data-m="ask" aria-pressed="true">Ask</button><button data-m="say">Speak</button></span>
-    <input id="composerInput" placeholder="Ask Claude anything…" autocomplete="off"
-           onkeydown="if(event.key==='Enter')sendComposer();if(event.key==='Escape')toggleType(false)">
-    <button class="send" onclick="sendComposer()" title="Send">↑</button>
-  </div>
-</div>
-
-<!-- ============ DRAWERS ============ -->
-<div class="scrim" id="scrim" onclick="closeDrawers()"></div>
-
-<aside class="drawer" id="drawerChat">
-  <div class="dhead"><h2>💬 Transcript</h2><div class="spacer"></div>
-    <button class="iconbtn" title="Clear" onclick="clearMem()">🗑</button>
-    <button class="iconbtn" title="Close" onclick="closeDrawers()">✕</button></div>
-  <div class="drawer-body"><div class="chat" id="convo"><div class="empty" id="empty">✦ Tap the orb and say hello — your conversation appears here.</div></div></div>
-</aside>
-
-<aside class="drawer" id="drawerCfg">
-  <div class="dhead"><h2>⚙ Device</h2><div class="spacer"></div>
-    <button class="iconbtn" title="Refresh" onclick="refreshAll()">⟳</button>
-    <button class="iconbtn" title="Close" onclick="closeDrawers()">✕</button></div>
-  <div class="drawer-body">
-    <div class="tiles">
-      <div class="tile"><div class="lbl">📶 Signal</div><div class="val" id="t_rssi">—</div>
-        <div class="bars" id="t_bars"><i></i><i></i><i></i><i></i></div></div>
-      <div class="tile"><div class="lbl">🧠 Free RAM</div><div class="val" id="t_mem">—</div>
-        <svg class="spark" id="sp_mem" viewBox="0 0 120 24" preserveAspectRatio="none"></svg></div>
-      <div class="tile"><div class="lbl">⏱ Uptime</div><div class="val" id="t_up">—</div><div class="foot">since boot</div></div>
-      <div class="tile"><div class="lbl">🕰 Clock</div><div class="val" id="t_rtc" style="font-size:18px">—</div><div class="foot" id="t_rtcd">on-board RTC</div></div>
-      <div class="tile" style="grid-column:1/-1"><div class="lbl">🔌 I²C devices</div>
-        <div class="val" id="t_scan" style="font-size:14px;font-weight:500;color:var(--ink-2);font-family:ui-monospace,Menlo,monospace">—</div></div>
-    </div>
-    <div class="sect-label">Controls</div>
-    <div class="grp"><span>Speaker volume</span>
-      <div class="slider"><input type="range" id="vol" min="0" max="100" value="70" oninput="sliderFill(this)" onchange="post('/api/vol',{v:+this.value})"><span class="num" id="voln">70</span></div></div>
-    <div class="grp"><span>Microphone gain</span>
-      <div class="slider"><input type="range" id="gain" min="0" max="14" value="12" oninput="sliderFill(this)" onchange="post('/api/gain',{g:+this.value})"><span class="num" id="gainn">12</span></div></div>
-    <div class="row-btns">
-      <button class="btn music" onclick="pickAudio()">♪ Play a file</button>
-      <button class="btn" onclick="post('/api/tone',{freq:880,ms:400})">🔔 Beep</button>
-      <button class="btn" onclick="scan()">🔍 Scan</button>
-    </div>
-    <input type="file" id="audioFile" accept="audio/*" style="display:none" onchange="uploadAudio(this)">
-    <div class="sect-label">Device</div>
-    <button class="btn wide" onclick="showPicker()">🔀 Switch device</button>
-    <button class="btn wide" onclick="disconnectDevice()">⏻ Disconnect</button>
-    <div class="foot" style="font-size:11px;color:var(--muted)">The orb glows a cool rainbow when idle and flows with the sound while anyone talks.</div>
-  </div>
-</aside>
-
-<!-- ============ DEVICE PICKER / BOOT ============ -->
-<div id="picker">
-  <div class="pk-card">
-    <h2>Choose your device</h2>
-    <p>Pick the Aria device to connect to.</p>
-    <div id="devlist"></div>
-    <button class="pk-connect" id="pkConnect" onclick="doConnect()" disabled>Connect</button>
-    <div class="pk-foot"><a onclick="loadDevices()">↻ Rescan devices</a></div>
-  </div>
-</div>
-
-<div id="toasts"></div>
-
-<script>
 "use strict";
 const $=id=>document.getElementById(id);
 const esc=s=>(s||'').replace(/[&<>]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));
 let currentState='', composerMode='ask', busy=false;   // '' so the first setState('idle') always initialises the pill
 let devices=[], selected=null;
 const memHistory=[];
-const CAP={
-  idle:['Ready','Tap the orb or press Space to talk.'],
-  listening:['Listening','Speak now — I stop when you pause.'],
-  thinking:['Thinking','Working out a good answer.'],
-  tool:['Using tools','Looking that up for you…'],
-  speaking:['Speaking','Watch the orb move with the sound.'],
-  connecting:['Connecting','Reaching your device.'],
-  ready:['Ready','Tap the orb to talk.'],
-  success:['Done','Ready when you are.'],
-  error:['Hmm','Something went wrong — try again.'],
-  disconnecting:['Goodbye','Disconnecting from the device.'],
-  music:['Playing music',''],
-};
+/* ---- state contract: the single source of truth, injected by the server as
+   window.__STATES__ (see server/state.py). The caption / dot-colour / animation /
+   aurora / 2D-fallback maps are DERIVED from it, so adding or changing a state
+   propagates everywhere automatically and the dashboard colours match the device
+   ring exactly. No hand-maintained per-state tables. */
+const STATES = window.__STATES__ || {};
+const _hex  = a => '#'+a.map(v=>Math.max(0,Math.min(255,Math.round(v))).toString(16).padStart(2,'0')).join('');
+const _lite = (a,n=70) => a.map(v=>Math.min(255,v+n));
+const _rgba = (a,al) => 'rgba('+a[0]+','+a[1]+','+a[2]+','+al+')';
+const CAP={}, DOTC={}, ANIM={}, AURA={}, GRAD2={};
+for(const [n,s] of Object.entries(STATES)){
+  CAP[n]=[s.caption, s.subtitle||''];
+  DOTC[n]=_hex(s.rgb);
+  ANIM[n]=!!s.animated;
+  AURA[n]=[_rgba(s.rgb,.42), _rgba(_lite(s.rgb),.34)];
+  GRAD2[n]=[s.rgb, _lite(s.rgb,90)];
+}
 
 async function post(url,body){try{
   const r=await fetch(url,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body||{})});
@@ -518,7 +82,7 @@ function singleTurn(){                                  // quick tap / Space: on
 }
 function startCall(){                                   // press-and-hold: continuous hands-free call
   if(!orbReady()||inCall) return;
-  post('/api/call/start',{}); inCall=true; setCallUI(true);
+  post('/api/call/start',{});   // server-driven: the WS 'call' event flips inCall + the UI on
 }
 function endCall(){ post('/api/call/end',{}); inCall=false; setCallUI(false); }
 /* hold detection */
@@ -593,26 +157,16 @@ document.addEventListener('keyup',e=>{ if(e.code==='Space') orbUp(); });
 function setState(s){
   if(s===currentState) return;      // heartbeat re-asserts the same state -> nothing to redraw (no flicker)
   currentState=s; $('cap').dataset.state=s;
-  const [cap]=CAP[s]||[s]; const anim=(s==='listening'||s==='thinking'||s==='tool'||s==='speaking'||s==='connecting');
+  const [cap]=CAP[s]||[s]; const anim=ANIM[s]||false;
   const capEl=$('cap');
-  // Surface EVERY state so the pill always says what the device is really doing —
-  // listening / thinking / using tools / speaking / connecting / playing music …;
-  // only true rest (idle) shows the calm "Ready".
-  const showCap=true;
-  const DOTC={idle:'#7fd6ff',connecting:'#22d3ee',listening:'#22c55e',thinking:'#f5a524',tool:'#f97316',speaking:'#a78bfa',music:'#a78bfa',ready:'#22c55e',success:'#34d399',error:'#ef4b4b',disconnecting:'#94a3b8'};
+  // Surface EVERY state so the pill always says what the device is really doing;
+  // only true rest (idle) shows the calm "Ready". Colours come from the contract.
   capEl.style.setProperty('--dot',DOTC[s]||'#8ab4ff');
-  capEl.classList.toggle('show',showCap);
+  capEl.classList.toggle('show',true);
   capEl.innerHTML='<i class="dot"></i><b>'+esc(cap)+(anim?'<span class="dots"></span>':'')+'</b>';
   if(s==='success'&&window.__orbBounce) window.__orbBounce();   // a happy little bounce
   busy=(s!=='idle');
-  const map={idle:['rgba(80,140,255,.42)','rgba(150,110,255,.38)'],listening:['rgba(34,197,94,.4)','rgba(120,220,160,.34)'],
-    thinking:['rgba(245,165,36,.4)','rgba(255,210,120,.32)'],tool:['rgba(249,115,22,.42)','rgba(253,186,116,.34)'],
-    speaking:['rgba(167,139,250,.42)','rgba(240,171,252,.36)'],
-    music:['rgba(150,120,255,.4)','rgba(120,200,255,.34)'],
-    connecting:['rgba(34,211,238,.4)','rgba(120,220,240,.32)'],ready:['rgba(34,197,94,.38)','rgba(120,220,160,.32)'],
-    success:['rgba(34,197,94,.42)','rgba(160,240,190,.34)'],error:['rgba(239,75,75,.42)','rgba(255,150,150,.34)'],
-    disconnecting:['rgba(100,116,139,.4)','rgba(150,170,190,.3)']};
-  const [x,y]=map[s]||map.idle; $('aurora').style.setProperty('--auraA',x); $('aurora').style.setProperty('--auraB',y);
+  const [x,y]=AURA[s]||AURA.idle; $('aurora').style.setProperty('--auraA',x); $('aurora').style.setProperty('--auraB',y);
   if(s==='thinking'||s==='tool') showTyping(); else hideTyping();
 }
 let speechTimer, speechSwap;
@@ -705,7 +259,9 @@ let curLevel=0, lvlTarget=0, lvlEventAt=0, moodRGB=null, vizMode=null;
 function computeLevel(now){
   let ambient = currentState==='listening'?0.11
               : currentState==='thinking'?0.10+0.06*Math.sin(now/300)
+              : currentState==='tool'?0.11+0.06*Math.sin(now/240)
               : currentState==='speaking'?0.08
+              : currentState==='music'?0.09
               : currentState==='connecting'?0.09+0.05*Math.sin(now/260)
               : currentState==='error'?0.13
               : 0.05+0.02*Math.sin(now/900);
@@ -734,20 +290,24 @@ const VIS={
   thinking:  {amp:.20,freq:2.10,speed:1.10,bright:1.00,bloom:.64,rot:.006,  pS:.9, pG:.5, pR:.9, pP:0,   sx:1.03,sy:.97,sz:1.03},
   tool:      {amp:.22,freq:2.30,speed:1.35,bright:1.02,bloom:.68,rot:.008,  pS:1.0,pG:.6, pR:.88,pP:.05, sx:1.04,sy:.96,sz:1.04},
   speaking:  {amp:.24,freq:1.65,speed:.72,bright:1.08,bloom:.76,rot:.0022, pS:.30,pG:0,  pR:1.05,pP:.45, sx:1,   sy:1,   sz:1  },
+  music:     {amp:.26,freq:1.55,speed:.80,bright:1.06,bloom:.74,rot:.003,  pS:.40,pG:0,  pR:1.10,pP:.55, sx:1,   sy:1,   sz:1  },
   connecting:{amp:.15,freq:1.30,speed:.60,bright:1.00,bloom:.60,rot:.004,  pS:.55,pG:.35,pR:.85,pP:0,   sx:1,   sy:1,   sz:1  },
   ready:     {amp:.15,freq:1.20,speed:.35,bright:1.00,bloom:.58,rot:.0014, pS:.12,pG:0,  pR:1.00,pP:0,   sx:1,   sy:1,   sz:1  },
   success:   {amp:.22,freq:1.20,speed:.50,bright:1.12,bloom:.80,rot:.002,  pS:.40,pG:0,  pR:1.22,pP:.30, sx:1.04,sy:1.06,sz:1.04},
   error:     {amp:.16,freq:1.70,speed:1.60,bright:.94,bloom:.50,rot:.001,  pS:.20,pG:0,  pR:1.10,pP:.10, sx:1.02,sy:.96,sz:1.02},
   disconnecting:{amp:.06,freq:1.00,speed:.20,bright:.45,bloom:.30,rot:.0006,pS:.05,pG:0, pR:.60,pP:0,   sx:.9,  sy:.9,  sz:.9 },
+  off:       {amp:.02,freq:1.00,speed:.05,bright:.12,bloom:.12,rot:.0003, pS:.02,pG:0,  pR:.40,pP:0,   sx:.85, sy:.85, sz:.85},
 };
 let mx=0,my=0;   // cursor position (-1..1) for the aware parallax lean
 let PREVIEW=false;   // /v2?s=<state> preview: lock the state against live WS events
 const COL={
   idle:['#4aa3ff','#7fd6ff'], listening:['#22c55e','#a7f3d0'], thinking:['#f5a524','#ffe08a'],
   tool:['#f97316','#fdba74'],
-  speaking:['#a78bfa','#f0abfc'], connecting:['#22d3ee','#a5f3fc'], ready:['#22c55e','#a7f3d0'],
-  success:['#34d399','#bbf7d0'], error:['#e23b3b','#ff7a7a'], disconnecting:['#64748b','#94a3b8'],
+  speaking:['#a78bfa','#f0abfc'], music:['#a78bfa','#c4b5fd'], connecting:['#22d3ee','#a5f3fc'], ready:['#22c55e','#a7f3d0'],
+  success:['#34d399','#bbf7d0'], error:['#e23b3b','#ff7a7a'], disconnecting:['#64748b','#94a3b8'], off:['#1a1f2a','#2a3140'],
 };
+// Fail loud if the hand-tuned orb maps ever miss a contract state (they must cover all).
+for(const _n of Object.keys(STATES)){ if(!VIS[_n]||!COL[_n]) console.warn('orb: no VIS/COL for state', _n); }
 
 async function init3D(){
   if(!window.WebGLRenderingContext) throw new Error('no webgl');
@@ -962,9 +522,8 @@ async function init3D(){
 /* --- 2D fallback: reactive canvas ring around the centre --- */
 const cv=$('viz'), g2=cv.getContext('2d'); let vsize=[0,0];
 const N=72, barVals=new Float32Array(N);
-const GRAD2={ listening:[[34,197,94],[167,243,208]], speaking:[[167,139,250],[240,171,252]],
-  thinking:[[245,165,36],[255,224,138]], connecting:[[34,211,238],[165,243,252]],
-  success:[[52,211,153],[187,247,208]], error:[[239,75,75],[255,179,179]] };
+/* GRAD2 (the 2D-fallback bar colours) is derived from the contract at the top of
+   this file — every state is covered automatically. */
 function sizeViz(){ const dpr=Math.min(2,devicePixelRatio||1); vsize=[innerWidth,innerHeight];
   cv.width=innerWidth*dpr; cv.height=innerHeight*dpr; g2.setTransform(dpr,0,0,dpr,0,0); }
 function drawViz(now){
@@ -1012,10 +571,23 @@ function toast(msg,ok){const d=document.createElement('div');d.className='toast'
   setTimeout(()=>{d.style.transition='opacity .4s,transform .4s';d.style.opacity='0';d.style.transform='translateY(8px)';setTimeout(()=>d.remove(),400);},ok?1600:4200);}
 
 /* ---------- websocket: react to every event ---------- */
+// timers/alarms: surface a ringing alert so the event is never silently dropped
+// (the WS 'alerts' message used to have no case at all).
+let _ringingAlerts=new Set();
+function applyAlerts(items){
+  items=items||[];
+  for(const a of items){ if(a.ringing && !_ringingAlerts.has(a.id)) toast('⏰ '+(a.label||'Timer'),true); }
+  _ringingAlerts=new Set(items.filter(a=>a.ringing).map(a=>a.id));
+}
+
+let _wsBackoff=1000;   // reconnect backoff (ms) — grows to a cap, resets on connect
 function connectWS(){
   const ws=new WebSocket((location.protocol==='https:'?'wss://':'ws://')+location.host+'/ws');
-  ws.onopen=()=>{$('live').className='live on';$('connlabel').textContent='live';};
-  ws.onclose=()=>{$('live').className='live off';$('connlabel').textContent='reconnecting';setTimeout(connectWS,1500);};
+  ws.onopen=()=>{$('live').className='live on';$('connlabel').textContent='live';_wsBackoff=1000;};
+  ws.onclose=()=>{$('live').className='live off';$('connlabel').textContent='reconnecting';
+    // exponential backoff (capped) so a downed server isn't hammered. On reconnect the
+    // server replays state/call/status/rtc/alerts/nowplaying, so the UI resyncs itself.
+    setTimeout(connectWS, _wsBackoff); _wsBackoff=Math.min(Math.round(_wsBackoff*1.7), 15000);};
   ws.onerror=()=>ws.close();
   ws.onmessage=ev=>{let m;try{m=JSON.parse(ev.data);}catch(_){return;}
     switch(m.t){
@@ -1028,10 +600,12 @@ function connectWS(){
       case 'board': handleBoard(m.op,m.data); break;
       case 'status':applyStatus(m); break;
       case 'rtc':   applyRtc(m); break;
+      case 'alerts':applyAlerts(m.items); break;
       case 'info':  toast(m.msg,true); break;
       case 'error': toast(m.msg); break;
       case 'nowplaying': applyNowPlaying(m); break;
       case 'nowprogress': applyNowProgress(m); break;
+      default: console.debug('unhandled WS event:', m.t, m);
     }};
 }
 
@@ -1187,6 +761,3 @@ connectWS();
 })();
 window.addEventListener('hashchange',applyPreview);
 poke();
-</script>
-</body>
-</html>

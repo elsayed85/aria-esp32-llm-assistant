@@ -139,9 +139,10 @@ class AppBoot(unittest.TestCase):
     def test_dashboard_page_served(self):
         from starlette.testclient import TestClient
         with TestClient(dashboard.app) as client:
-            r = client.get("/v2")
+            r = client.get("/")
             self.assertEqual(r.status_code, 200)
             self.assertTrue(len(r.text) > 1000)
+            self.assertIn("window.__STATES__", r.text)   # contract injected for the browser
 
     def test_ws_replays_state_on_connect(self):
         from starlette.testclient import TestClient

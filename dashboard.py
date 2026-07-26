@@ -28,6 +28,7 @@ import openai
 import uvicorn
 from fastapi import Body, FastAPI, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import HTMLResponse, JSONResponse, Response
+from fastapi.staticfiles import StaticFiles
 
 import agent_tools
 import boardctl
@@ -60,6 +61,9 @@ except Exception as _yd:
     print("yt-dlp unavailable, add_to_library disabled:", _yd)
 
 app = FastAPI()
+# Static dashboard assets (CSS + JS modules). The HTML itself is served by index()
+# so it can inject the state contract per request.
+app.mount("/assets", StaticFiles(directory=str(DIR / "web" / "assets")), name="assets")
 # Explicit timeouts + a single retry so a bad/absent uplink fails in seconds with a
 # spoken message, instead of the SDK's default multi-retry backoff hanging ~60s silently.
 oai = openai.OpenAI(timeout=30.0, max_retries=1)
@@ -1434,15 +1438,11 @@ async def _capture_loop():
 
 @app.get("/")
 async def index():
-    return HTMLResponse((DIR / "dashboard.html").read_text())
-
-
-@app.get("/v2")
-async def index_v2():
-    # New "living orb" UI. Served fresh per request so HTML edits need only a
-    # browser refresh. We inject window.__STATES__ (the state contract) so the UI's
-    # captions/colours/animation come from the single source of truth (server/state.py).
-    html = (DIR / "dashboard_v2.html").read_text()
+    # The one dashboard — the "living orb" UI (web/index.html + web/assets/*),
+    # served fresh per request so HTML/CSS/JS edits need only a browser refresh.
+    # We inject window.__STATES__ (the state contract) so the UI's captions, colours,
+    # and animation come from the single source of truth (server/state.py).
+    html = (DIR / "web" / "index.html").read_text()
     inject = "<script>window.__STATES__=%s;</script>" % json.dumps(state.contract())
     return HTMLResponse(html.replace("</head>", inject + "</head>", 1))
 
