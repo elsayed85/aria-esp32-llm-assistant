@@ -35,6 +35,8 @@ import boardctl
 from server.config import cfg   # loads .env + config/*.yaml; the single source of truth
 from server import state        # the UI state contract (single source of truth)
 from server.state import set_state, set_state_threadsafe
+from server import tools as tool_registry   # one tool registry + dispatcher
+from server.tools import Tool
 
 try:
     import gemini_tts     # Gemini multilingual TTS for the speak_text tool
@@ -153,16 +155,7 @@ DISCONNECT_LINE = cfg.server.voice.disconnect_line
 
 # Anthropic native server tool — runs on Anthropic's side, results come back in the
 # same response (may end with stop_reason "pause_turn", handled in _claude).
-WEB_SEARCH_TOOL = {
-    "type": "web_search_20260209",
-    "name": "web_search",
-    "max_uses": cfg.server.timing.web_search_max_uses,
-    "allowed_callers": ["direct"],   # let fast models (Haiku) use it; no programmatic calling
-    "user_location": {"type": "approximate", "city": cfg.server.home.city,
-                      "region": cfg.server.home.region_name, "country": cfg.server.home.country,
-                      "timezone": cfg.server.home.tz},
-}
-
+# web_search lives in server/tools/web.py (registered there). Mood-light colours:
 # Named colours for the mood-light tool. Needs firmware v3 (MOOD/MOODOFF/BRIGHT) on
 # the board — the current firmware's idle animation overwrites a plain LED within 40ms.
 COLORS = {
@@ -246,10 +239,9 @@ DEVICE_TOOLS = [
      "input_schema": {"type": "object", "properties": {}, "required": []}},
 ]
 
-ALL_TOOLS = ([SEARCH_MUSIC_TOOL, PLAY_MUSIC_TOOL, PLAY_PLAYLIST_TOOL, MUSIC_CONTROL_TOOL]
-             + ([ADD_MUSIC_TOOL] if yt_dlp is not None else [])
-             + agent_tools.TOOLS + DEVICE_TOOLS + [WEB_SEARCH_TOOL])
-
+# The tool list handed to Claude is now tool_registry.schemas() (availability-gated);
+# device/music/scheduler/speech tools are registered near the bottom of this file,
+# info + web tools register themselves in server/tools/.
 history = []          # Claude conversation memory
 clients = set()       # connected websockets
 active = {"ip": boardctl.HOST, "port": boardctl.PORT, "connected": False}
@@ -550,63 +542,61 @@ def _download_song(query):
         return Path(ydl.prepare_filename(info))
 
 
-def _run_tool(name, inp):
-    """Execute a Claude tool call. Music is queued (played after the reply) and
-    reports device availability so Claude can tell the user honestly."""
+# ---- music tool handlers (registered into the tool registry near the bottom) ----
+# Each returns a plain string; music is queued and played after the reply, and reports
+# device availability so Claude can tell the user honestly.
+def _tool_search_music(inp):
+    if not _music_catalog():
+        return "There's no music on the device yet — drop audio files into the music folder."
+    hits = _search_music(inp.get("query", ""))
+    if not hits:
+        return "No songs match that. Available on the device: " + ", ".join(_search_music("")) + "."
+    return "Found %d song(s): %s." % (len(hits), ", ".join(hits))
+
+
+def _tool_play_music(inp):
+    if not active.get("connected"):
+        return "The device isn't connected right now, so I can't play it."
+    path, names = _match_track(inp.get("track", ""))
+    if not names:
+        return "There's no music on the device yet — drop audio files into the music folder."
+    if path is None:
+        return "I couldn't find that song. Available tracks: " + ", ".join(names) + "."
+    display = _display_name(path)
+    _music_enqueue([(str(path), display)])
+    if _music_task is not None and not _music_task.done():
+        return f"Added {display} to the queue."
+    return f"Playing {display} now."
+
+
+def _tool_play_playlist(inp):
     global _music_shuffle
-    if name == "search_music_library":
-        if not _music_catalog():
-            return "There's no music on the device yet — drop audio files into the music folder."
-        hits = _search_music((inp or {}).get("query", ""))
-        if not hits:
-            return "No songs match that. Available on the device: " + ", ".join(_search_music("")) + "."
-        return "Found %d song(s): %s." % (len(hits), ", ".join(hits))
-    if name == "play_music":
-        if not active.get("connected"):
-            return "The device isn't connected right now, so I can't play it."
-        path, names = _match_track((inp or {}).get("track", ""))
-        if not names:
-            return "There's no music on the device yet — drop audio files into the music folder."
-        if path is None:
-            return "I couldn't find that song. Available tracks: " + ", ".join(names) + "."
-        display = _display_name(path)
-        _music_enqueue([(str(path), display)])
-        if _music_task is not None and not _music_task.done():
-            return f"Added {display} to the queue."
-        return f"Playing {display} now."
-    if name == "play_playlist":
-        if not active.get("connected"):
-            return "The device isn't connected right now, so I can't play it."
-        tracks = _search_tracks((inp or {}).get("filter", ""), limit=500)
-        if not tracks:
-            return "I couldn't find any songs for that. The library has: " + ", ".join(_search_music("")) + "."
-        shuffle = bool((inp or {}).get("shuffle"))
-        _music_shuffle = shuffle
-        _music_enqueue([(str(p), n) for p, n in tracks])
-        return "Queued %d songs%s; starting now." % (len(tracks), " on shuffle" if shuffle else "")
-    if name == "music_control":
-        action = {"previous": "prev", "skip": "next"}.get((inp or {}).get("action", ""),
-                                                           (inp or {}).get("action", ""))
-        return _music_signal(action)
-    if name == "add_to_library":
-        if yt_dlp is None:
-            return "Downloading isn't set up on this device — I can only play songs already in the library."
-        q = (inp or {}).get("query", "").strip()
-        if not q:
-            return "Which song should I add? Give me the title and artist."
-        try:
-            path = _download_song(q)               # blocking (~10-30s); we're on a worker thread
-        except Exception as e:
-            return "I couldn't download that one: %s" % str(e)[:160]
-        nm = _display_name(path)
-        return "Added %s to the library — say 'play %s' to hear it." % (nm, nm)
-    result = agent_tools.run_tool(name, inp)     # weather, time, holidays, trains
-    if result is not None:
-        return result
-    result = _run_device_tool(name, inp)         # lighting, volume, chime, timers…
-    if result is not None:
-        return result
-    return "Unknown tool."
+    if not active.get("connected"):
+        return "The device isn't connected right now, so I can't play it."
+    tracks = _search_tracks(inp.get("filter", ""), limit=500)
+    if not tracks:
+        return "I couldn't find any songs for that. The library has: " + ", ".join(_search_music("")) + "."
+    shuffle = bool(inp.get("shuffle"))
+    _music_shuffle = shuffle
+    _music_enqueue([(str(p), n) for p, n in tracks])
+    return "Queued %d songs%s; starting now." % (len(tracks), " on shuffle" if shuffle else "")
+
+
+def _tool_music_control(inp):
+    action = {"previous": "prev", "skip": "next"}.get(inp.get("action", ""), inp.get("action", ""))
+    return _music_signal(action)
+
+
+def _tool_add_to_library(inp):
+    q = (inp.get("query", "") or "").strip()
+    if not q:
+        return "Which song should I add? Give me the title and artist."
+    try:
+        path = _download_song(q)               # blocking (~10-30s); we're on a worker thread
+    except Exception as e:
+        return "I couldn't download that one: %s" % str(e)[:160]
+    nm = _display_name(path)
+    return "Added %s to the library — say 'play %s' to hear it." % (nm, nm)
 
 
 HOME_TZ = cfg.server.home.tz          # Alex's home timezone
@@ -638,7 +628,7 @@ def _claude(text):
         for _round in range(TOOL_ROUNDS):    # bounded tool-use loop
             _ct = time.time()
             resp = claude.messages.create(model=MODEL, max_tokens=MAX_TOKENS, system=_system_prompt(),
-                                          messages=msgs, tools=ALL_TOOLS)
+                                          messages=msgs, tools=tool_registry.schemas())
             _dbg("[CLAUDE] round %d api=%.1fs stop=%s" % (_round, time.time() - _ct, resp.stop_reason))
             if resp.stop_reason in ("pause_turn", "tool_use") and not tool_ring:
                 tool_ring = True             # first tool this turn -> hold the ring red
@@ -652,7 +642,7 @@ def _claude(text):
                 msgs.append({"role": "assistant", "content": resp.content})
                 msgs.append({"role": "user", "content": [
                     {"type": "tool_result", "tool_use_id": b.id,
-                     "content": _run_tool(b.name, b.input or {})}
+                     "content": tool_registry.dispatch(b.name, b.input or {})}
                     for b in resp.content if b.type == "tool_use"]})
                 _dbg("[CLAUDE]   tools=%s exec=%.1fs" % (_names, time.time() - _tt))
                 continue
@@ -680,7 +670,7 @@ def _claude(text):
     return reply, delivery
 
 
-# ---------- device + scheduler tools (executed in the threadpool via _run_tool) ----------
+# ---------- device + scheduler tool helpers (handlers registered via the tool registry) ----------
 _OFFLINE = "The device isn't reachable right now."
 
 
@@ -894,129 +884,172 @@ def _fw_result(resp, ok):
     return "Done — %s." % ok
 
 
-def _run_device_tool(name, inp):
+# ---- device / scheduler / speech tool handlers (registered below) ----
+def _tool_end_call(inp):
     global _hangup_requested
-    inp = inp or {}
-    if name == "end_call":
-        if not _call_active:
-            return "There's no active call right now, so there's nothing to hang up."
-        _hangup_requested = True    # the call loop ends after this reply is spoken
-        return "Okay — say a short goodbye; I'll hang up right after."
-    if name == "set_light":
-        color = (inp.get("color") or "").strip().lower()
-        if inp.get("brightness") is not None:
-            _board_cmd("BRIGHT %d" % _clampi(inp.get("brightness"), 0, 100, 60))
-        if color in ("rainbow", "auto", "default", "", "animate"):
-            resp = _board_cmd("MOODOFF")
-            if resp is not None and not resp.startswith("ERR"):
-                _emit_soon("mood", rgb=None)          # browser orb/ring back to rainbow
-            return _light_result(resp, "the ring is back to the rotating rainbow")
-        if color not in COLORS:
-            return ("I don't know the colour '%s'. Try warm, white, red, orange, yellow, green, "
-                    "cyan, blue, purple, pink — or 'rainbow'." % color)
-        r, g, b = COLORS[color]
-        resp = _board_cmd("MOOD %d %d %d" % (r, g, b))
+    if not _call_active:
+        return "There's no active call right now, so there's nothing to hang up."
+    _hangup_requested = True    # the call loop ends after this reply is spoken
+    return "Okay — say a short goodbye; I'll hang up right after."
+
+
+def _tool_set_light(inp):
+    color = (inp.get("color") or "").strip().lower()
+    if inp.get("brightness") is not None:
+        _board_cmd("BRIGHT %d" % _clampi(inp.get("brightness"), 0, 100, 60))
+    if color in ("rainbow", "auto", "default", "", "animate"):
+        resp = _board_cmd("MOODOFF")
         if resp is not None and not resp.startswith("ERR"):
-            _emit_soon("mood", rgb=[r, g, b])         # mirror on the dashboard orb/ring
-        return _light_result(resp, "the ring is now %s" % color)
-    if name == "set_brightness":
-        lvl = _clampi(inp.get("level"), 0, 100, 60)
-        return _fw_result(_board_cmd("BRIGHT %d" % lvl), "ring brightness set to %d%%" % lvl)
-    if name == "set_volume":
-        lvl = _clampi(inp.get("level"), 0, 100, 70)
-        r = _board_cmd("VOL %d" % lvl)
-        return "Speaker volume set to %d%%." % lvl if r is not None else _OFFLINE
-    if name == "chime":
-        seqs = {"ding": [(880, 160)], "success": [(660, 120), (990, 200)],
-                "alert": [(1200, 120), (1200, 140)],
-                "alarm": [(988, 200), (1319, 200), (988, 260)]}
-        style = (inp.get("style") or "ding").lower()
-        for hz, ms in seqs.get(style, seqs["ding"]):
-            if _board_cmd("TONE %d %d" % (hz, ms)) is None:
-                return _OFFLINE
-        return "Played the %s chime." % style
-    if name == "speak_text":
-        if gemini_tts is None:
-            return "Multilingual voice isn't available right now."
-        text = (inp.get("text") or "").strip()
-        if not text:
-            return "What should I say, and in which language?"
-        if not active.get("connected"):
-            return "The device isn't connected right now, so I can't play it."
-        if _dispatching or _music_queue or _pending_speech:
-            return "The device is busy playing something — try again in a moment."
-        try:
-            raw = gemini_tts.synthesize(text, voice=inp.get("voice"), style=inp.get("style"))
-            final = "/tmp/dash_speak.wav"
-            subprocess.run(["afconvert", "-f", "WAVE", "-d", "LEI16@16000", "-c", "1", raw, final],
-                           check=True)
-            _queue_speech(final)
-            return "Ready — I'll say that on the speaker right after this."
-        except Exception as e:
-            return "Sorry, I couldn't generate that voice clip (%s)." % e
-    if name == "set_timer":
-        secs = _clampi(inp.get("seconds"), 0, 86400, 0) + _clampi(inp.get("minutes"), 0, 1440, 0) * 60
-        if secs <= 0:
-            return "How long should the timer run?"
-        label = (inp.get("label") or "").strip()
-        msg = "%s timer is done." % label if label else "Your timer is done."
-        return "Timer set for %s." % _fmt_dur(secs) if _schedule(secs, msg) else _OFFLINE
-    if name == "set_alarm":
-        delay = _clock_delay(inp.get("at"))
-        if not delay:
-            return "What time should the alarm go off? Give a time like 7:30."
-        label = (inp.get("label") or "").strip()
-        msg = "%s." % label if label else "Your alarm is going off."
-        return ("Alarm set for %s, %s from now." % (inp.get("at"), _fmt_dur(delay))
-                if _schedule(delay, msg) else _OFFLINE)
-    if name == "set_reminder":
-        text = (inp.get("text") or "").strip()
-        if not text:
-            return "What should I remind you about?"
-        if inp.get("at"):
-            delay, when = _clock_delay(inp.get("at")), "at %s" % inp.get("at")
-        elif inp.get("in_minutes") is not None:
-            delay = _clampi(inp.get("in_minutes"), 0, 10080, 0) * 60
-            when = "in %s" % _fmt_dur(delay) if delay else None
-        else:
-            delay, when = None, None
-        if not delay:
-            return "When should I remind you — in how many minutes, or at what time?"
-        return ("Okay, I'll remind you %s: %s" % (when, text)
-                if _schedule(delay, "Reminder: %s" % text) else _OFFLINE)
-    if name == "list_alerts":
-        if not _alerts:
-            return "You have no timers, alarms, or reminders set."
-        now = time.time()
-        items = sorted(_alerts.values(), key=lambda a: a["fire_at"])
-        return "Pending: " + "; ".join(
-            "number %d, %s, in %s" % (a["id"], a["label"], _fmt_dur(max(0, a["fire_at"] - now)))
-            for a in items) + "."
-    if name == "cancel_alert":
-        which = str(inp.get("which") or "").strip().lower()
-        if which in ("all", "everything", ""):
-            n = len(_alerts) + len(_ringing)
-            _alerts.clear()
-            if _ringing and MAIN_LOOP is not None:
-                MAIN_LOOP.call_soon_threadsafe(_dismiss_ringing)   # silence anything sounding
+            _emit_soon("mood", rgb=None)          # browser orb/ring back to rainbow
+        return _light_result(resp, "the ring is back to the rotating rainbow")
+    if color not in COLORS:
+        return ("I don't know the colour '%s'. Try warm, white, red, orange, yellow, green, "
+                "cyan, blue, purple, pink — or 'rainbow'." % color)
+    r, g, b = COLORS[color]
+    resp = _board_cmd("MOOD %d %d %d" % (r, g, b))
+    if resp is not None and not resp.startswith("ERR"):
+        _emit_soon("mood", rgb=[r, g, b])         # mirror on the dashboard orb/ring
+    return _light_result(resp, "the ring is now %s" % color)
+
+
+def _tool_set_brightness(inp):
+    lvl = _clampi(inp.get("level"), 0, 100, 60)
+    return _fw_result(_board_cmd("BRIGHT %d" % lvl), "ring brightness set to %d%%" % lvl)
+
+
+def _tool_set_volume(inp):
+    lvl = _clampi(inp.get("level"), 0, 100, 70)
+    r = _board_cmd("VOL %d" % lvl)
+    return "Speaker volume set to %d%%." % lvl if r is not None else _OFFLINE
+
+
+def _tool_chime(inp):
+    seqs = {"ding": [(880, 160)], "success": [(660, 120), (990, 200)],
+            "alert": [(1200, 120), (1200, 140)],
+            "alarm": [(988, 200), (1319, 200), (988, 260)]}
+    style = (inp.get("style") or "ding").lower()
+    for hz, ms in seqs.get(style, seqs["ding"]):
+        if _board_cmd("TONE %d %d" % (hz, ms)) is None:
+            return _OFFLINE
+    return "Played the %s chime." % style
+
+
+def _tool_speak_text(inp):
+    if gemini_tts is None:
+        return "Multilingual voice isn't available right now."
+    text = (inp.get("text") or "").strip()
+    if not text:
+        return "What should I say, and in which language?"
+    if not active.get("connected"):
+        return "The device isn't connected right now, so I can't play it."
+    if _dispatching or _music_queue or _pending_speech:
+        return "The device is busy playing something — try again in a moment."
+    try:
+        raw = gemini_tts.synthesize(text, voice=inp.get("voice"), style=inp.get("style"))
+        final = "/tmp/dash_speak.wav"
+        subprocess.run(["afconvert", "-f", "WAVE", "-d", "LEI16@16000", "-c", "1", raw, final],
+                       check=True)
+        _queue_speech(final)
+        return "Ready — I'll say that on the speaker right after this."
+    except Exception as e:
+        return "Sorry, I couldn't generate that voice clip (%s)." % e
+
+
+def _tool_set_timer(inp):
+    secs = _clampi(inp.get("seconds"), 0, 86400, 0) + _clampi(inp.get("minutes"), 0, 1440, 0) * 60
+    if secs <= 0:
+        return "How long should the timer run?"
+    label = (inp.get("label") or "").strip()
+    msg = "%s timer is done." % label if label else "Your timer is done."
+    return "Timer set for %s." % _fmt_dur(secs) if _schedule(secs, msg) else _OFFLINE
+
+
+def _tool_set_alarm(inp):
+    delay = _clock_delay(inp.get("at"))
+    if not delay:
+        return "What time should the alarm go off? Give a time like 7:30."
+    label = (inp.get("label") or "").strip()
+    msg = "%s." % label if label else "Your alarm is going off."
+    return ("Alarm set for %s, %s from now." % (inp.get("at"), _fmt_dur(delay))
+            if _schedule(delay, msg) else _OFFLINE)
+
+
+def _tool_set_reminder(inp):
+    text = (inp.get("text") or "").strip()
+    if not text:
+        return "What should I remind you about?"
+    if inp.get("at"):
+        delay, when = _clock_delay(inp.get("at")), "at %s" % inp.get("at")
+    elif inp.get("in_minutes") is not None:
+        delay = _clampi(inp.get("in_minutes"), 0, 10080, 0) * 60
+        when = "in %s" % _fmt_dur(delay) if delay else None
+    else:
+        delay, when = None, None
+    if not delay:
+        return "When should I remind you — in how many minutes, or at what time?"
+    return ("Okay, I'll remind you %s: %s" % (when, text)
+            if _schedule(delay, "Reminder: %s" % text) else _OFFLINE)
+
+
+def _tool_list_alerts(inp):
+    if not _alerts:
+        return "You have no timers, alarms, or reminders set."
+    now = time.time()
+    items = sorted(_alerts.values(), key=lambda a: a["fire_at"])
+    return "Pending: " + "; ".join(
+        "number %d, %s, in %s" % (a["id"], a["label"], _fmt_dur(max(0, a["fire_at"] - now)))
+        for a in items) + "."
+
+
+def _tool_cancel_alert(inp):
+    which = str(inp.get("which") or "").strip().lower()
+    if which in ("all", "everything", ""):
+        n = len(_alerts) + len(_ringing)
+        _alerts.clear()
+        if _ringing and MAIN_LOOP is not None:
+            MAIN_LOOP.call_soon_threadsafe(_dismiss_ringing)   # silence anything sounding
+        _save_alerts()
+        _emit_alerts_soon()
+        return "Cancelled all %d." % n if n else "There's nothing to cancel."
+    try:
+        if _alerts.pop(int(which.lstrip("#")), None):
             _save_alerts()
             _emit_alerts_soon()
-            return "Cancelled all %d." % n if n else "There's nothing to cancel."
-        try:
-            if _alerts.pop(int(which.lstrip("#")), None):
-                _save_alerts()
-                _emit_alerts_soon()
-                return "Cancelled that one."
-        except ValueError:
-            pass
-        for aid, a in list(_alerts.items()):
-            if which in a["label"].lower():
-                _alerts.pop(aid)
-                _save_alerts()
-                _emit_alerts_soon()
-                return "Cancelled that one."
-        return "I couldn't find that timer or alarm."
-    return None
+            return "Cancelled that one."
+    except ValueError:
+        pass
+    for aid, a in list(_alerts.items()):
+        if which in a["label"].lower():
+            _alerts.pop(aid)
+            _save_alerts()
+            _emit_alerts_soon()
+            return "Cancelled that one."
+    return "I couldn't find that timer or alarm."
+
+
+# ---- register every tool as a {definition, description, handler} unit ----
+# (info + web tools register themselves in server/tools/; these need the board +
+# event-loop state that lives here, so they register from the app.)
+_DEV = {t["name"]: t for t in DEVICE_TOOLS}
+tool_registry.register(Tool("search_music_library", SEARCH_MUSIC_TOOL, _tool_search_music))
+tool_registry.register(Tool("play_music", PLAY_MUSIC_TOOL, _tool_play_music))
+tool_registry.register(Tool("play_playlist", PLAY_PLAYLIST_TOOL, _tool_play_playlist))
+tool_registry.register(Tool("music_control", MUSIC_CONTROL_TOOL, _tool_music_control))
+tool_registry.register(Tool("add_to_library", ADD_MUSIC_TOOL, _tool_add_to_library,
+                            available=lambda: yt_dlp is not None,
+                            offline_msg="Downloading isn't set up on this device — "
+                                        "I can only play songs already in the library."))
+tool_registry.register(Tool("set_light", _DEV["set_light"], _tool_set_light))
+tool_registry.register(Tool("set_brightness", _DEV["set_brightness"], _tool_set_brightness))
+tool_registry.register(Tool("set_volume", _DEV["set_volume"], _tool_set_volume))
+tool_registry.register(Tool("chime", _DEV["chime"], _tool_chime))
+tool_registry.register(Tool("speak_text", _DEV["speak_text"], _tool_speak_text))
+tool_registry.register(Tool("set_timer", _DEV["set_timer"], _tool_set_timer))
+tool_registry.register(Tool("set_alarm", _DEV["set_alarm"], _tool_set_alarm))
+tool_registry.register(Tool("set_reminder", _DEV["set_reminder"], _tool_set_reminder))
+tool_registry.register(Tool("list_alerts", _DEV["list_alerts"], _tool_list_alerts))
+tool_registry.register(Tool("cancel_alert", _DEV["cancel_alert"], _tool_cancel_alert))
+tool_registry.register(Tool("end_call", _DEV["end_call"], _tool_end_call))
 
 
 def _tts_wav(text, instructions=None, slot=""):
