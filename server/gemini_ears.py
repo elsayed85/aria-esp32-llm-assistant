@@ -22,7 +22,7 @@ import wave
 from google import genai
 from google.genai import types
 
-import boardctl
+from server import boardctl
 
 MODEL = os.environ.get("GEMINI_LIVE_MODEL", "gemini-3.1-flash-live-preview")
 _client = None
@@ -212,7 +212,7 @@ async def _file_chunks(path, pad_s=2.0):   # ample trailing silence so Gemini's 
 if __name__ == "__main__":
     import sys
     from pathlib import Path
-    for _l in Path(__file__).with_name(".env").read_text().splitlines():
+    for _l in (Path(__file__).resolve().parent.parent / ".env").read_text().splitlines():
         _l = _l.strip()
         if _l and not _l.startswith("#") and "=" in _l:
             k, v = _l.split("=", 1)

@@ -7,7 +7,8 @@ PY       := $(VENV)/bin/python
 MPREMOTE := $(VENV)/bin/mpremote
 ESPTOOL  := $(VENV)/bin/esptool.py
 PORT     ?= /dev/cu.usbmodem1101
-FIRMWARE ?= voice_server.py
+FIRMWARE ?= firmware/voice_server.py
+STATES   ?= firmware/states_gen.py
 BACKUP   ?= refs/main_backup.py
 DASH_URL ?= http://127.0.0.1:8000
 
@@ -38,15 +39,15 @@ dashboard dash: ## Run the Aria server/dashboard (venv python, auto-loads .env) 
 
 # ---- firmware / board ----
 .PHONY: check-states
-check-states: ## Regenerate states_gen.py from the state contract + syntax-check firmware
+check-states: ## Regenerate firmware/states_gen.py from the state contract + syntax-check firmware
 	$(PY) scripts/gen_states.py
-	$(PY) -m py_compile $(FIRMWARE) states_gen.py
+	$(PY) -m py_compile $(FIRMWARE) $(STATES)
 	@echo "states_gen.py regenerated; firmware syntax OK."
 
 .PHONY: deploy redeploy
 deploy redeploy: check-states ## Copy firmware (+states_gen.py) -> board and reset
 	$(MP) fs cp $(FIRMWARE) :main.py
-	$(MP) fs cp states_gen.py :states_gen.py
+	$(MP) fs cp $(STATES) :states_gen.py
 	$(MP) reset
 	@echo "Deployed $(FIRMWARE) + states_gen.py as :main.py/:states_gen.py and reset."
 	@echo "Board re-enumerates in ~2-4s."
@@ -84,4 +85,4 @@ test: ## Run the smoke-test safety net (stdlib unittest, no hardware needed)
 
 .PHONY: test-tools
 test-tools: ## Self-test the keyless Claude tools (weather/time/etc.)
-	$(PY) agent_tools.py
+	$(PY) -m server.agent_tools

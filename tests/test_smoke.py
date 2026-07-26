@@ -12,8 +12,8 @@ contacted on app startup, which the app test stubs out.
 """
 import unittest
 
-import agent_tools
-import dashboard
+from server import agent_tools
+from server import app as dashboard   # the app module (was top-level dashboard.py)
 
 
 class PureHelpers(unittest.TestCase):

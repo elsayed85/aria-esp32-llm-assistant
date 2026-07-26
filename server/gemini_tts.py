@@ -15,7 +15,7 @@ from pathlib import Path
 
 # Load .env so this works standalone too (dashboard already sets these when it
 # imports us; setdefault won't clobber an already-set key).
-_env = Path(__file__).with_name(".env")
+_env = Path(__file__).resolve().parent.parent / ".env"   # repo root
 if _env.exists():
     for _l in _env.read_text().splitlines():
         _l = _l.strip()

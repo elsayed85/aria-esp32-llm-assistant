@@ -17,7 +17,7 @@ sys.path.insert(0, str(ROOT))
 
 from server import state   # noqa: E402  (needs ROOT on the path first)
 
-OUT = ROOT / "states_gen.py"
+OUT = ROOT / "firmware" / "states_gen.py"
 
 
 def render():

@@ -3,7 +3,7 @@
 Thin registration around ``agent_tools`` (which owns the implementations + the home
 identity from config). Each tool becomes a discrete registry unit {schema, handler}.
 """
-import agent_tools
+from server import agent_tools
 
 from .base import Tool, register
 
