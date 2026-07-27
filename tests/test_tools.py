@@ -196,6 +196,75 @@ class MusicToolsWithoutDevice(unittest.TestCase):
         self.assertTrue(out)
 
 
+class DeviceReachability(unittest.TestCase):
+    """Was B12: `connected` was set True and never cleared, so the playback tools kept
+    promising a vanished board. Intent ("connected") and observed reachability
+    ("online") are now tracked separately."""
+
+    def setUp(self):
+        self._active = dict(dashboard.active)
+        self._cmd = dashboard.boardctl.cmd
+
+    def tearDown(self):
+        dashboard.active.clear()
+        dashboard.active.update(self._active)
+        dashboard.boardctl.cmd = self._cmd
+
+    def test_no_session_means_unavailable(self):
+        dashboard.active.update(connected=False, online=True)
+        self.assertFalse(dashboard._device_available())
+
+    def test_unknown_reachability_is_optimistic(self):
+        """A fresh start must not refuse the very first command."""
+        dashboard.active.update(connected=True, online=None)
+        self.assertTrue(dashboard._device_available())
+
+    def test_observed_online(self):
+        dashboard.active.update(connected=True, online=True)
+        self.assertTrue(dashboard._device_available())
+
+    def test_observed_offline(self):
+        dashboard.active.update(connected=True, online=False)
+        self.assertFalse(dashboard._device_available())
+
+    def test_board_cmd_records_failure(self):
+        dashboard.active.update(connected=True, online=True)
+
+        def _dead(*_a, **_k):
+            raise ConnectionError("gone")
+
+        dashboard.boardctl.cmd = _dead
+        self.assertIsNone(dashboard._board_cmd("STATUS"))
+        self.assertIs(dashboard.active["online"], False)
+
+    def test_board_cmd_records_success(self):
+        dashboard.active.update(connected=True, online=False)
+        dashboard.boardctl.cmd = lambda *_a, **_k: "OK"
+        self.assertEqual(dashboard._board_cmd("STATUS"), "OK")
+        self.assertIs(dashboard.active["online"], True)
+
+    def test_playback_tools_refuse_a_vanished_board(self):
+        """The whole point: connected-but-unreachable must be reported honestly."""
+        dashboard.active.update(connected=True, online=False)
+        self.assertEqual(dashboard._tool_play_music({"track": "x"}),
+                         "The device isn't connected right now, so I can't play it.")
+        self.assertEqual(dashboard._tool_play_playlist({}),
+                         "The device isn't connected right now, so I can't play it.")
+
+    def test_a_failed_command_makes_the_next_playback_attempt_honest(self):
+        """End to end: a dead board is discovered by a tool call, and the next
+        play_music says so instead of queueing into the void."""
+        dashboard.active.update(connected=True, online=None)
+
+        def _dead(*_a, **_k):
+            raise ConnectionError("gone")
+
+        dashboard.boardctl.cmd = _dead
+        dashboard._tool_set_volume({"level": 50})          # discovers the board is gone
+        self.assertEqual(dashboard._tool_play_music({"track": "x"}),
+                         "The device isn't connected right now, so I can't play it.")
+
+
 class MusicControlMapping(unittest.TestCase):
     """The tool's vocabulary ('previous'/'skip') differs from the internal one."""
 

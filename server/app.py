@@ -25,12 +25,11 @@ import wave
 from pathlib import Path
 import anthropic
 import openai
-import uvicorn
 from fastapi import Body, FastAPI, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import HTMLResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 
-from server import agent_tools, boardctl
+from server import boardctl
 from server.config import cfg   # loads .env + config/*.yaml; the single source of truth
 from server.paths import ROOT   # repo root — anchors web/, music/, alerts.json
 from server import state        # the UI state contract (single source of truth)
@@ -129,7 +128,19 @@ DISCONNECT_LINE = cfg.server.voice.disconnect_line
 # info + web tools register themselves in server/tools/.
 history = []          # Claude conversation memory
 clients = set()       # connected websockets
-active = {"ip": boardctl.HOST, "port": boardctl.PORT, "connected": False}
+# "connected" = session intent: a device has been selected/adopted (the browser handshake,
+# /api/select, or _ensure_connected). "online" = last OBSERVED reachability, updated
+# whenever we actually talk to the board. They are separate because a user-driven
+# disconnect must not be undone by a successful poll, and a board that silently vanishes
+# must not keep being reported as available (it used to: "connected" was set True and
+# never cleared, so the music/speech tools happily promised playback to a dead board).
+# None = not yet known; treated optimistically so the first command is never refused.
+active = {"ip": boardctl.HOST, "port": boardctl.PORT, "connected": False, "online": None}
+
+
+def _device_available():
+    """True unless we have positive evidence the board is unreachable."""
+    return bool(active.get("connected")) and active.get("online") is not False
 # Logical UI state + its whole contract (names, colours, captions, board-forward,
 # auto-revert, watchdog limits) live in server/state.py — the single source of truth
 # shared with the browser (window.__STATES__) and firmware. Drive it with set_state /
@@ -219,6 +230,7 @@ async def _emit_status():
         data["connected"] = True
     except Exception:
         data = {"connected": False}
+    active["online"] = data["connected"]      # the freshest reachability signal we get
     # Carry the call flag so the dashboard can self-heal a stuck "In call" UI if it
     # ever missed the call=False event (e.g. a device-side hang-up during a WS hiccup).
     # This loop only runs when NOT in a call, so this is always False here — used purely
@@ -321,7 +333,7 @@ def _tool_search_music(inp):
 
 
 def _tool_play_music(inp):
-    if not active.get("connected"):
+    if not _device_available():
         return "The device isn't connected right now, so I can't play it."
     path, names = _match_track(inp.get("track", ""))
     if not names:
@@ -337,7 +349,7 @@ def _tool_play_music(inp):
 
 def _tool_play_playlist(inp):
     global _music_shuffle
-    if not active.get("connected"):
+    if not _device_available():
         return "The device isn't connected right now, so I can't play it."
     tracks = _search_tracks(inp.get("filter", ""), limit=500)
     if not tracks:
@@ -441,10 +453,17 @@ _OFFLINE = "The device isn't reachable right now."
 
 
 def _board_cmd(line):
+    """Send one board command from a tool handler; None if the board didn't answer.
+
+    Records what we just learned about reachability in `active["online"]`, so the tools
+    have a truthful answer to "is the device there?" without a separate probe."""
     try:
-        return boardctl.cmd(line)
+        resp = boardctl.cmd(line)
     except Exception:
+        active["online"] = False
         return None
+    active["online"] = True
+    return resp
 
 
 def _emit_soon(t, **data):
@@ -706,7 +725,7 @@ def _tool_speak_text(inp):
     text = (inp.get("text") or "").strip()
     if not text:
         return "What should I say, and in which language?"
-    if not active.get("connected"):
+    if not _device_available():
         return "The device isn't connected right now, so I can't play it."
     if _dispatching or _music_queue or _pending_speech:
         return "The device is busy playing something — try again in a moment."
@@ -1869,6 +1888,8 @@ async def api_devices():
         online = True
     else:
         online = await asyncio.to_thread(_probe, ip, port)
+    if ip == active.get("ip"):
+        active["online"] = online        # the picker's probe is a reachability answer too
     devs.append({"id": "wifi:%s" % ip, "name": "ESP32-S3 Audio Board", "kind": "wifi",
                  "addr": "%s : %d" % (ip, port), "ip": ip, "port": port,
                  "online": online, "default": True})
@@ -1889,6 +1910,7 @@ async def api_select(ip: str = Body(...), port: int = Body(8888)):
     # like play_music work even when the one-time spoken greeting is skipped (e.g. a
     # page refresh after a server restart). The greeting stays gated on the client.
     active["connected"] = True
+    active["online"] = None      # fresh target: reachability unknown again, not stale-False
     return {"ok": True, "ip": ip, "port": int(port)}
 
 
@@ -1897,6 +1919,7 @@ async def api_connect():
     global _interrupt
     _interrupt = False
     active["connected"] = True
+    active["online"] = None      # re-probe on next use rather than trusting a stale False
     await emit("info", msg="🔌 connected")
     await set_state("speaking")
     try:
@@ -1979,5 +2002,6 @@ async def api_reset_memory():
     return {"ok": True}
 
 
-if __name__ == "__main__":
-    uvicorn.run(app, host=cfg.server.network.host, port=cfg.server.network.port, log_level="warning")
+# The entrypoint lives in server/__main__.py (`python -m server`). This module used to
+# carry its own uvicorn.run() block as well — two copies of the same launch config that
+# could drift apart.
