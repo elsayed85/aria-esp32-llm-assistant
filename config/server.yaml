@@ -8,7 +8,7 @@ network:
 
 # The one home identity. Used for weather/time/trains/holidays defaults, the
 # live-clock line, and web-search locality. (Was duplicated across dashboard.py
-# and agent_tools.py — now a single source.)
+# and the tool sources — now a single source.)
 home:
   label: "Springfield, Germany"
   city: "Springfield"

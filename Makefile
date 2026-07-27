@@ -84,5 +84,5 @@ test: ## Run the smoke-test safety net (stdlib unittest, no hardware needed)
 	$(PY) -m unittest discover -s tests -p 'test_*.py'
 
 .PHONY: test-tools
-test-tools: ## Self-test the keyless Claude tools (weather/time/etc.)
-	$(PY) -m server.agent_tools
+test-tools: ## Live self-test of the keyless data sources (weather/time/holidays/trains)
+	$(PY) -m server.tools.sources

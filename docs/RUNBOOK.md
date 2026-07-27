@@ -100,7 +100,7 @@ grep -E "\[CLAUDE\]|\[TIMING\]" /tmp/aria_dashboard.log | tail   # turn latency 
 | `web/index.html` + `web/assets/{styles.css,app.js}` | the single dashboard UI |
 | `server/boardctl.py` | serialized TCP client to the board (reads target from `config/device.yaml`) |
 | `server/gemini_ears.py` / `server/gemini_tts.py` | Gemini STT (orb/call) / multilingual TTS |
-| `server/agent_tools.py` | keyless tools (weather/time/holidays/trains) |
+| `server/tools/sources/` | keyless data sources (weather/time/holidays/trains) |
 | `config/server.yaml` / `config/device.yaml` | non-secret config: models/home/timing · board ip/port + fs/hold_ms/wifi |
 | `prompts/system.txt` | the LLM system prompt |
 | `firmware/wifi_config.py` | board WiFi credentials (deployed to board) |

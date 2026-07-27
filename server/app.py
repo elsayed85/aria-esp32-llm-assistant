@@ -26,8 +26,7 @@ from server.paths import ROOT   # repo root — anchors web/, alerts.json
 from server import states       # the UI state contract (single source of truth)
 from server.bus import EventBus
 from server.states import StateMachine
-from server import tools as tool_registry   # one tool registry + dispatcher
-from server.tools import Tool
+from server.tools import FunctionTool, ToolRegistry, WebSearchTool, clamp_int, info_tools
 from server.audio.dsp import wav_levels
 from server.audio.scratch import discard, safe_ext, scratch
 from server.audio.stt import Transcriber
@@ -116,9 +115,17 @@ library = MusicLibrary()
 # `in_call` is injected because call state belongs to the call loop, not the player: it
 # must not resume into a live call between that call's turns.
 player = MusicPlayer(board, library, bus, state, floor, in_call=lambda: call.active)
-# Timers/alarms/reminders. `speak` is injected so the scheduler doesn't own TTS; alerts
-# persist to alerts.json so a restart doesn't silently drop a pending timer.
-brain = Brain(claude, tool_registry, state, MODEL, MAX_TOKENS, TOOL_ROUNDS,
+# The tools Claude may call. The keyless info tools and web_search need nothing from here;
+# the device/music/scheduler/speech tools are added at the bottom of this file, where the
+# board and event-loop state their handlers use lives.
+tools = ToolRegistry(*info_tools(),
+                     WebSearchTool(city=cfg.server.home.city,
+                                   region=cfg.server.home.region_name,
+                                   country=cfg.server.home.country,
+                                   tz=cfg.server.home.tz,
+                                   max_uses=cfg.server.timing.web_search_max_uses),
+                     debug=_dbg)
+brain = Brain(claude, tools, state, MODEL, MAX_TOKENS, TOOL_ROUNDS,
               SYSTEM, DEFAULT_DELIVERY, tz=HOME_TZ, city=cfg.server.home.city,
               max_turns=cfg.server.models.history_turns, debug=_dbg)
 turns = TurnRunner(brain, speech, stt, recorder, board, bus, state, floor, listen_gate,
@@ -126,6 +133,8 @@ turns = TurnRunner(brain, speech, stt, recorder, board, bus, state, floor, liste
 call = CallSession(turns, board, bus, state, floor, listen_gate,
                    max_empties=cfg.server.timing.call_max_empties,
                    btn_swallow=cfg.server.timing.btn_swallow)
+# Timers/alarms/reminders. `speak` is injected so the scheduler doesn't own TTS; alerts
+# persist to alerts.json so a restart doesn't silently drop a pending timer.
 scheduler = AlertScheduler(bus, state, board, floor, speak=turns.speak,
                            path=ROOT / "alerts.json",
                            pings=cfg.server.timing.alert_pings,
@@ -136,7 +145,7 @@ scheduler = AlertScheduler(bus, state, board, floor, speak=turns.speak,
 # ---------------------------------------------------------------------------
 # Runtime state still owned by this module (each moves out in a later step).
 # ---------------------------------------------------------------------------
-# The tool list handed to Claude is tool_registry.schemas() (availability-gated);
+# The tool list handed to Claude is tools.schemas() (availability-gated);
 # device/music/scheduler/speech tools are registered near the bottom of this file,
 # info + web tools register themselves in server/tools/.
 # "connected" = session intent: a device has been selected/adopted (the browser handshake,
@@ -315,13 +324,6 @@ def _board_cmd(line):
 _emit_soon = bus.emit_threadsafe   # publish from a worker thread (tool handlers)
 
 
-def _clampi(v, lo, hi, default):
-    try:
-        return max(lo, min(hi, int(v)))
-    except Exception:
-        return default
-
-
 def _light_result(resp, ok):
     if resp is None:
         return _OFFLINE
@@ -348,7 +350,7 @@ def _tool_end_call(inp):
 def _tool_set_light(inp):
     color = (inp.get("color") or "").strip().lower()
     if inp.get("brightness") is not None:
-        _board_cmd("BRIGHT %d" % _clampi(inp.get("brightness"), 0, 100, 60))
+        _board_cmd("BRIGHT %d" % clamp_int(inp.get("brightness"), 0, 100, 60))
     if color in ("rainbow", "auto", "default", "", "animate"):
         resp = _board_cmd("MOODOFF")
         if resp is not None and not resp.startswith("ERR"):
@@ -365,12 +367,12 @@ def _tool_set_light(inp):
 
 
 def _tool_set_brightness(inp):
-    lvl = _clampi(inp.get("level"), 0, 100, 60)
+    lvl = clamp_int(inp.get("level"), 0, 100, 60)
     return _fw_result(_board_cmd("BRIGHT %d" % lvl), "ring brightness set to %d%%" % lvl)
 
 
 def _tool_set_volume(inp):
-    lvl = _clampi(inp.get("level"), 0, 100, 70)
+    lvl = clamp_int(inp.get("level"), 0, 100, 70)
     r = _board_cmd("VOL %d" % lvl)
     return "Speaker volume set to %d%%." % lvl if r is not None else _OFFLINE
 
@@ -408,7 +410,7 @@ def _tool_speak_text(inp):
 
 
 def _tool_set_timer(inp):
-    secs = _clampi(inp.get("seconds"), 0, 86400, 0) + _clampi(inp.get("minutes"), 0, 1440, 0) * 60
+    secs = clamp_int(inp.get("seconds"), 0, 86400, 0) + clamp_int(inp.get("minutes"), 0, 1440, 0) * 60
     if secs <= 0:
         return "How long should the timer run?"
     label = (inp.get("label") or "").strip()
@@ -436,7 +438,7 @@ def _tool_set_reminder(inp):
     if inp.get("at"):
         delay, when = clock_delay(inp.get("at"), HOME_TZ), "at %s" % inp.get("at")
     elif inp.get("in_minutes") is not None:
-        delay = _clampi(inp.get("in_minutes"), 0, 10080, 0) * 60
+        delay = clamp_int(inp.get("in_minutes"), 0, 10080, 0) * 60
         when = "in %s" % spoken_duration(delay) if delay else None
     else:
         delay, when = None, None
@@ -478,29 +480,31 @@ def _tool_cancel_alert(inp):
     return "Cancelled that one."
 
 
-# ---- register every tool as a {definition, description, handler} unit ----
-# (info + web tools register themselves in server/tools/; these need the board +
-# event-loop state that lives here, so they register from the app.)
+# ---- add the tools whose handlers need the board + event-loop state that lives here ----
+# (Step 9b turns each of these into its own class in server/tools/, with the collaborator
+# it actually needs — the player, the scheduler, the call — passed in.)
 _DEV = {t["name"]: t for t in DEVICE_TOOLS}
-tool_registry.register(Tool("search_music_library", SEARCH_MUSIC_TOOL, _tool_search_music))
-tool_registry.register(Tool("play_music", PLAY_MUSIC_TOOL, _tool_play_music))
-tool_registry.register(Tool("play_playlist", PLAY_PLAYLIST_TOOL, _tool_play_playlist))
-tool_registry.register(Tool("music_control", MUSIC_CONTROL_TOOL, _tool_music_control))
-tool_registry.register(Tool("add_to_library", ADD_MUSIC_TOOL, _tool_add_to_library,
-                            available=lambda: library.can_download,
-                            offline_msg="Downloading isn't set up on this device — "
-                                        "I can only play songs already in the library."))
-tool_registry.register(Tool("set_light", _DEV["set_light"], _tool_set_light))
-tool_registry.register(Tool("set_brightness", _DEV["set_brightness"], _tool_set_brightness))
-tool_registry.register(Tool("set_volume", _DEV["set_volume"], _tool_set_volume))
-tool_registry.register(Tool("chime", _DEV["chime"], _tool_chime))
-tool_registry.register(Tool("speak_text", _DEV["speak_text"], _tool_speak_text))
-tool_registry.register(Tool("set_timer", _DEV["set_timer"], _tool_set_timer))
-tool_registry.register(Tool("set_alarm", _DEV["set_alarm"], _tool_set_alarm))
-tool_registry.register(Tool("set_reminder", _DEV["set_reminder"], _tool_set_reminder))
-tool_registry.register(Tool("list_alerts", _DEV["list_alerts"], _tool_list_alerts))
-tool_registry.register(Tool("cancel_alert", _DEV["cancel_alert"], _tool_cancel_alert))
-tool_registry.register(Tool("end_call", _DEV["end_call"], _tool_end_call))
+tools.add(
+    FunctionTool("search_music_library", SEARCH_MUSIC_TOOL, _tool_search_music),
+    FunctionTool("play_music", PLAY_MUSIC_TOOL, _tool_play_music),
+    FunctionTool("play_playlist", PLAY_PLAYLIST_TOOL, _tool_play_playlist),
+    FunctionTool("music_control", MUSIC_CONTROL_TOOL, _tool_music_control),
+    FunctionTool("add_to_library", ADD_MUSIC_TOOL, _tool_add_to_library,
+                 available=lambda: library.can_download,
+                 offline_msg="Downloading isn't set up on this device — "
+                             "I can only play songs already in the library."),
+    FunctionTool("set_light", _DEV["set_light"], _tool_set_light),
+    FunctionTool("set_brightness", _DEV["set_brightness"], _tool_set_brightness),
+    FunctionTool("set_volume", _DEV["set_volume"], _tool_set_volume),
+    FunctionTool("chime", _DEV["chime"], _tool_chime),
+    FunctionTool("speak_text", _DEV["speak_text"], _tool_speak_text),
+    FunctionTool("set_timer", _DEV["set_timer"], _tool_set_timer),
+    FunctionTool("set_alarm", _DEV["set_alarm"], _tool_set_alarm),
+    FunctionTool("set_reminder", _DEV["set_reminder"], _tool_set_reminder),
+    FunctionTool("list_alerts", _DEV["list_alerts"], _tool_list_alerts),
+    FunctionTool("cancel_alert", _DEV["cancel_alert"], _tool_cancel_alert),
+    FunctionTool("end_call", _DEV["end_call"], _tool_end_call),
+)
 
 
 # ---------- routes ----------
@@ -548,7 +552,7 @@ async def api_alerts_dismiss():
 @app.post("/api/alerts/snooze")
 async def api_alerts_snooze(minutes: int = Body(5, embed=True)):
     """Silence what's sounding and re-arm each one N minutes later (default 5)."""
-    mins = _clampi(minutes, 1, 180, 5)
+    mins = clamp_int(minutes, 1, 180, 5)
     labels = [r["label"] for r in scheduler.ringing.values()]
     scheduler.dismiss()
     for label in labels:

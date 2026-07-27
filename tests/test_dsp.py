@@ -11,7 +11,6 @@ import unittest
 import wave
 from pathlib import Path
 
-from server import app as dashboard
 from server.audio import dsp
 
 
@@ -182,21 +181,8 @@ class SentenceSplitting(unittest.TestCase):
         self.assertEqual(" ".join(dsp.split_sentences(text)), text)
 
 
-class Clamp(unittest.TestCase):
-    """`_clampi` — every tool handler funnels user/LLM numbers through this."""
-
-    def test_clamps_to_range(self):
-        self.assertEqual(dashboard._clampi(150, 0, 100, 60), 100)
-        self.assertEqual(dashboard._clampi(-5, 0, 100, 60), 0)
-        self.assertEqual(dashboard._clampi(50, 0, 100, 60), 50)
-
-    def test_coerces_numeric_strings(self):
-        self.assertEqual(dashboard._clampi("50", 0, 100, 60), 50)
-
-    def test_falls_back_on_junk(self):
-        self.assertEqual(dashboard._clampi(None, 0, 100, 60), 60)
-        self.assertEqual(dashboard._clampi("abc", 0, 100, 60), 60)
-        self.assertEqual(dashboard._clampi({}, 0, 100, 60), 60)
+# The number clamp every tool argument goes through moved to server/tools/base.py with
+# the rest of the tool machinery; it's covered by test_tools.ClampInt.
 
 
 if __name__ == "__main__":

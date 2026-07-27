@@ -1,13 +1,95 @@
-"""Keyless information tools: weather, time, holidays, trains.
+"""The keyless information tools: weather, time, holidays, trains.
 
-Thin registration around ``agent_tools`` (which owns the implementations + the home
-identity from config). Each tool becomes a discrete registry unit {schema, handler}.
+One class per tool, each a thin shell over its data source in
+:mod:`server.tools.sources` — the class owns the schema (what Claude is told it can ask
+for) and the argument defaults; the source owns the API call and the wording. Nothing here
+needs the board, so these are constructed with no collaborators at all.
 """
-from server import agent_tools
+from .base import Tool, tool_schema
+from .sources import get_holidays, get_time, get_trains, get_weather
+from .sources.weather import VALID_INCLUDE
 
-from .base import Tool, register
+_ANYWHERE = "City or place name. Omit for home."
 
-for _schema in agent_tools.TOOLS:
-    _name = _schema["name"]
-    register(Tool(name=_name, schema=_schema,
-                  handler=(lambda inp, n=_name: agent_tools.run_tool(n, inp))))
+
+class WeatherTool(Tool):
+    name = "get_weather"
+    schema = tool_schema(
+        "get_weather",
+        "Get current weather or a forecast for any place, via the free Open-Meteo API. "
+        "Use for anything about temperature, rain, wind, humidity, UV, or the forecast. "
+        "Omit 'location' for Alex's home in Springfield, Germany; pass a city name "
+        "(e.g. 'Munich', 'Paris', 'Tokyo') for anywhere else.",
+        {"location": {"type": "string", "description": _ANYWHERE},
+         "when": {"type": "string", "enum": ["now", "today", "tomorrow", "week"],
+                  "description": "'now' = current conditions; 'today'/'tomorrow' = that "
+                                 "day's forecast; 'week' = next 7 days. Default 'now'."},
+         "units": {"type": "string", "enum": ["metric", "imperial"],
+                   "description": "metric = °C/km/h (default), imperial = °F/mph."},
+         "include": {"type": "array", "items": {"type": "string", "enum": VALID_INCLUDE},
+                     "description": "Which details to report. Default: temperature, "
+                                    "precipitation, wind, humidity."}})
+
+    def run(self, inp):
+        return get_weather(inp.get("location"), inp.get("when", "now"),
+                           inp.get("units", "metric"), inp.get("include"))
+
+
+class TimeTool(Tool):
+    name = "get_time"
+    schema = tool_schema(
+        "get_time",
+        "Get the current local time and date for a place. Omit 'location' for Alex's "
+        "home in Springfield, Germany; pass a city name for anywhere else.",
+        {"location": {"type": "string", "description": _ANYWHERE}})
+
+    def run(self, inp):
+        return get_time(inp.get("location"))
+
+
+class HolidaysTool(Tool):
+    name = "get_holidays"
+    schema = tool_schema(
+        "get_holidays",
+        "Public holidays for a country (default Germany), via the free Nager.Date API. "
+        "Use for 'when's the next holiday', 'is X a holiday', or this year's holidays. "
+        "Defaults to nationwide + Alex's state, Bavaria.",
+        {"country": {"type": "string",
+                     "description": "Country name or ISO code. Omit for Germany."},
+         "when": {"type": "string", "enum": ["next", "year"],
+                  "description": "'next' = upcoming holidays (default); 'year' = all "
+                                 "this year."},
+         "scope": {"type": "string", "enum": ["local", "national", "all"],
+                   "description": "'local' = nationwide + Bavaria (default); 'national' "
+                                  "= nationwide only; 'all' = every regional holiday."}})
+
+    def run(self, inp):
+        return get_holidays(inp.get("country"), inp.get("when", "next"),
+                            inp.get("scope", "local"))
+
+
+class TrainsTool(Tool):
+    name = "get_trains"
+    schema = tool_schema(
+        "get_trains",
+        "Live train and S-Bahn departures from a German station (Deutsche Bahn realtime). "
+        "Use for 'when's my next train', departures, or a trip to another city. Omit "
+        "'station' for Alex's home station, Springfield. Give 'to' to show only trains "
+        "heading toward a city (e.g. Munich).",
+        {"station": {"type": "string",
+                     "description": "Departure station. Omit for Springfield (home)."},
+         "to": {"type": "string",
+                "description": "Only trains heading toward this city/station."},
+         "count": {"type": "integer",
+                   "description": "How many departures to list (default 3)."}})
+
+    def run(self, inp):
+        return get_trains(inp.get("station"), inp.get("to"), inp.get("count", 3))
+
+
+def info_tools():
+    """The four keyless info tools, ready to register."""
+    return [WeatherTool(), TimeTool(), HolidaysTool(), TrainsTool()]
+
+
+__all__ = ["WeatherTool", "TimeTool", "HolidaysTool", "TrainsTool", "info_tools"]

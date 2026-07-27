@@ -80,11 +80,11 @@ iot/
 │   ├── state.py            #   THE UI state contract (single source of truth)
 │   ├── musiclib.py         #   local music library (scan/search/download)
 │   ├── boardctl.py         #   serialized TCP client to the board
-│   ├── agent_tools.py      #   keyless tools (weather/time/holidays/trains)
 │   ├── gemini_tts.py       #   Gemini multilingual TTS (speak_text)
 │   ├── gemini_ears.py      #   Gemini Live STT (call-mode "ears")
 │   ├── music_meta.py       #   ID3/MP4 tag + cover-art reader
-│   └── tools/              #   tool registry (base.py, info.py, web.py, defs.py)
+│   └── tools/              #   one class per LLM tool + the registry (base.py),
+│                           #   sources/ = the keyless weather/time/holiday/train APIs
 ├── firmware/               # MicroPython for the ESP32 board
 │   ├── voice_server.py     #   deployed as :main.py (TCP :8888; audio + control/telemetry)
 │   ├── states_gen.py       #   GENERATED from server/state.py (make check-states)
