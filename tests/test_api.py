@@ -5,6 +5,7 @@ is unreachable and no LLM/TTS call is made, so this exercises the real handlers 
 including the honest degradation paths (502 / 503 / 404) that the dashboard relies on.
 """
 import json
+import threading
 import unittest
 from pathlib import Path
 
@@ -97,6 +98,37 @@ class DirectBoardControls(ApiBase):
                 self.assertEqual(r.status_code, 503, path)
                 self.assertTrue(r.json()["busy"], path)
                 self.assertNotIn(wire, self.board_calls)   # never reached the board
+
+    def test_a_recording_makes_telemetry_answer_busy_not_time_out(self):
+        """Was the `/api/board/rtc` timeout: a listen turn holds the board's single connection
+        for up to 15s without being "streaming", so a telemetry read queued behind it and came
+        back as {"error": "timed out"} twenty seconds later. Now the client waits briefly for
+        its turn and the route reports a busy device instead."""
+        board = self.aria.board
+        real = type(board).command.__get__(board)          # the genuine lock-waiting path
+        board.command = lambda line, **kw: real(line, wait=0.2, **kw)
+        with board._lock:                                  # what a recording holds
+            self.assertFalse(self.aria.floor.streaming)    # and it is NOT "streaming"
+            for path in ("/api/board/status", "/api/board/rtc", "/api/board/scan"):
+                r = self.client.get(path)
+                self.assertEqual(r.status_code, 503, path)
+                self.assertTrue(r.json()["busy"], path)
+            r = self.client.post("/api/vol", json={"v": 55})
+            self.assertEqual(r.status_code, 503)
+            self.assertTrue(r.json()["busy"])
+        self.assertNotIn("RTC", self.board_calls)          # nothing was even attempted
+
+    def test_a_brief_collision_is_waited_out_rather_than_reported(self):
+        """The button watcher polls every 0.25-0.8s, so refusing the instant the wire is in use
+        would make a manual read almost never succeed on a slow link."""
+        board = self.aria.board
+        released = threading.Event()
+        board._lock.acquire()
+        threading.Timer(0.2, lambda: (board._lock.release(), released.set())).start()
+        r = self.client.get("/api/board/status")            # waits, then hits the dead board
+        self.assertTrue(released.wait(2))
+        self.assertEqual(r.status_code, 502)                # got its turn; the board is stubbed
+        self.assertIn("STATUS", self.board_calls)
 
     def test_failure_is_surfaced_on_the_event_bus(self):
         """The dashboard learns why a control failed, not just that it did."""

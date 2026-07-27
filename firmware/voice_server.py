@@ -49,10 +49,18 @@ PREBUFFER_BYTES = int(FS * 2 * 0.4)
 WIFI_CONNECT_TIMEOUT_MS = 20000   # per WiFi connect attempt before retrying
 WIFI_BACKOFF_START_MS = 1000      # first retry wait; doubles up to the cap
 WIFI_BACKOFF_MAX_MS = 30000
-WDT_TIMEOUT_S = 0                 # hardware watchdog: 0 = OFF. Set e.g. 30 to auto-reboot a
-                                  # wedged board — enable only after confirming it doesn't
-                                  # false-fire (it's fed in the idle loop, WiFi retries, and
-                                  # the play/record chunk loops).
+WDT_TIMEOUT_S = 30                # hardware watchdog: auto-reboot a wedged board. ON now, as
+                                  # a precaution rather than a fix: machine.I2S.readinto()
+                                  # blocks with NO timeout, so a stalled mic would hang the
+                                  # serve loop forever — lwIP would keep answering pings while
+                                  # TCP went dead, with nothing printed and no REPL to inspect.
+                                  # Safe against false fires: it is fed in the idle loop (~40ms),
+                                  # in the WiFi retry waits (~250ms) and in the play/record chunk
+                                  # loops, the long thinking/TTS pauses happen on the server not
+                                  # here, and it is armed only after WiFi is up so the one-off
+                                  # codec init can't trip it.
+HEARTBEAT_MS = 60000              # one console line a minute: the last one before silence is
+                                  # how you find out *when* a wedge happened.
 
 wdt = None
 
@@ -201,7 +209,32 @@ def send_all(conn, data):
         mv = mv[conn.send(mv):]
 
 
+MIN_REPLY = 80          # bytes; see reply()
+
+
 def reply(conn, s):
+    """Send one control reply, padded to at least MIN_REPLY bytes.
+
+    The padding is a workaround for a measured property of this network, not part of the
+    protocol: replies shorter than ~50 bytes were silently dropped between the board and the
+    Mac, while longer ones always arrived. What the evidence showed, in order:
+
+      * the board's own send reported success every time ("send returned 25 of 25"), finished
+        in 2 ms and closed the socket — while the caller waited out its timeout and got
+        nothing;
+      * a minimal echo server run OUTSIDE this firmware reproduced it exactly: 61, 81 and 201
+        byte replies arrived, 21 and 41 byte ones did not;
+      * ICMP at the same sizes had 0% loss, so the radio is not dropping frames at random;
+      * TCP_NODELAY on the accepted socket changed nothing;
+      * padding short replies to 64 bytes made every previously-dead command answer, 6/6.
+
+    So STATUS (79 bytes) always worked while BTNGET (25) and every "OK" (2) never did — which
+    is exactly what made the buttons, the ring and the timer panel look broken while telemetry
+    seemed fine. Callers strip the line and json.loads ignores trailing space, so nothing above
+    this function can tell.
+    """
+    if len(s) < MIN_REPLY:
+        s += " " * (MIN_REPLY - len(s))
     send_all(conn, (s + "\n").encode())
 
 
@@ -535,21 +568,76 @@ def readline(conn):
 wlan = network.WLAN(network.STA_IF)
 
 
+def _no_power_save():
+    """Turn WiFi power-save OFF, which is what makes the link usable at all.
+
+    MicroPython defaults to PM_PERFORMANCE: the radio sleeps between the AP's beacons and
+    only wakes ~every 100 ms. Measured from the Mac, that put a **110 ms floor** under every
+    packet, so a single command — connect, request, reply, close — cost several beacon waits,
+    and a retransmission pushed it into seconds. Commands were taking 0.5-23 s and the 20 s
+    client timeout was being hit regularly. With PM_NONE the same round trip is a few ms.
+
+    The cost is idle current (a few tens of mA), which is the right trade for a device that
+    has to answer instantly and is USB-powered most of the time.
+    """
+    try:
+        wlan.config(pm=network.WLAN.PM_NONE)
+        print("WIFI power-save off")
+    except Exception as e:                     # older build without the constant: not fatal
+        print("WIFI power-save unchanged:", e)
+
+
+def _strongest_bssid(ssid):
+    """The MAC of the strongest radio broadcasting `ssid`, or None if we can't tell.
+
+    A FRITZ mesh (base + repeater) broadcasts ONE SSID from two radios, and MicroPython's
+    connect() takes whichever the driver happens to find first and never roams. Measured here:
+    two radios on the same SSID *and* the same channel, one at -67 dBm in the same room and one
+    at -93 dBm across the flat — and the board had latched onto the far one. At -93 dBm every
+    command became seconds of retries and the dashboard reported timeouts.
+
+    Scanning costs ~2 s at boot (and on a rejoin), which buys a 26 dB better link.
+    """
+    try:
+        best = None
+        for net in wlan.scan():
+            if net[0] == ssid.encode() and (best is None or net[3] > best[3]):
+                best = net
+        if best:
+            print("WIFI best radio %s at %d dBm ch%d" % (
+                ":".join("%02x" % b for b in best[1]), best[3], best[2]))
+            return best[1]
+    except Exception as e:
+        print("WIFI scan failed, letting the driver choose:", e)
+    return None
+
+
 def wifi_connect():
     """Join WiFi, retrying forever with capped exponential backoff. Replaces the old
     connect-once-or-SystemExit, which silently killed the board on any drop."""
     wlan.active(True)
+    if wlan.isconnected():                 # already up (a soft reset keeps the association)
+        _no_power_save()
     backoff = WIFI_BACKOFF_START_MS
     while not wlan.isconnected():
         print("Connecting to WiFi:", SSID)
+        bssid = _strongest_bssid(SSID)
         try:
-            wlan.connect(SSID, PASSWORD)
+            if bssid:
+                wlan.connect(SSID, PASSWORD, bssid=bssid)
+            else:
+                wlan.connect(SSID, PASSWORD)
         except OSError as e:
             print("wifi connect err", e)
+            try:
+                wlan.connect(SSID, PASSWORD)      # some ports reject the bssid kwarg
+            except OSError as e2:
+                print("wifi connect err (no bssid)", e2)
         t = 0
         while not wlan.isconnected() and t < WIFI_CONNECT_TIMEOUT_MS:
             time.sleep_ms(250); t += 250; _feed_wdt()
         if wlan.isconnected():
+            _no_power_save()               # must be re-applied after every (re)join
             break
         set_leds(30, 0, 0)                     # dim red while retrying
         print("WIFI retry in %dms" % backoff)
@@ -572,12 +660,24 @@ if WDT_TIMEOUT_S > 0:
 srv = socket.socket()
 srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
 srv.bind(("0.0.0.0", PORT))
-srv.listen(1)
+# Backlog of 2, not 1: the server closes its side the moment it has the reply, but this
+# board is still finishing its own close when the next command's SYN arrives — and with a
+# backlog of 1 that SYN was simply dropped, so the caller waited out its whole timeout for a
+# command the board never saw. One slot of slack removed most of those.
+srv.listen(2)
 srv.settimeout(0.04)   # wake often so the idle rainbow can animate between connections
 print("LISTENING on %s:%d" % (ip, PORT))
 
 idle_phase = 0
+last_beat = time.ticks_ms()
 while True:
+    if time.ticks_diff(time.ticks_ms(), last_beat) > HEARTBEAT_MS:
+        last_beat = time.ticks_ms()
+        try:
+            print("ALIVE up=%ds rssi=%s mem=%d" % (time.ticks_diff(time.ticks_ms(), BOOT_MS) // 1000,
+                                                   wlan.status("rssi"), gc.mem_free()))
+        except Exception:
+            pass
     try:
         conn, addr = srv.accept()
     except OSError:                 # accept timeout -> scan buttons + render the ring state
@@ -591,6 +691,12 @@ while True:
         continue
     _feed_wdt()
     conn.settimeout(8)              # bounded: a dead/slow client can't wedge the board
+    # NO setsockopt(TCP_NODELAY) here. It was tried and it BROKE the protocol: this build
+    # accepts the call but small replies then never leave the board — BTNGET (~30 B), RTC
+    # (~45 B) and every "OK" vanished while STATUS (~90 B) still arrived, because only the
+    # bigger ones were pushed out. The board read the command, printed it, and answered into
+    # a void, so every caller sat there until its timeout. Nagle is not the problem worth
+    # solving here anyway: replies are one small write followed immediately by a close.
     try:
         cmd = readline(conn)
         p = cmd.split()

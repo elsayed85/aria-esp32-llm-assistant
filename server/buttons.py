@@ -24,12 +24,17 @@ import json
 import time
 
 
+POLL_WAIT = 0.1             # a latch poll yields the wire instead of queueing for it
+POLL_TIMEOUT = 1.5          # and gives up quickly: the press stays latched for the next one
+POLL_TRIES = 1
+
+
 class ButtonWatcher:
     """Polls the latch while the device is idle, and runs what each press means."""
 
     START_DELAY = 2.0          # let the app settle before the first board round-trip
     FAST_POLL = 0.25           # right after activity: stay responsive to follow-ups
-    IDLE_POLL = 0.8            # nothing happening: back off and leave the board alone
+    IDLE_POLL = 1.2            # nothing happening: back off and leave the board alone
     BUSY_FAST_SECS = 10        # something's running -> poll fast once it frees up
     PRESS_FAST_SECS = 10       # a press -> expect another one soon
     SWALLOW_FAST_SECS = 3      # a phantom latch -> the next real press is probably close
@@ -88,7 +93,11 @@ class ButtonWatcher:
             self._quicken(self.BUSY_FAST_SECS)
             return None
         try:
-            data = json.loads(await asyncio.to_thread(self.board.command, "BTNGET"))
+            # Barely any wait: presses are latched on the board, so a poll that can't get the
+            # wire loses nothing by skipping — and it leaves the wire for whatever is using it.
+            data = json.loads(await asyncio.to_thread(
+                self.board.command, "BTNGET", timeout=POLL_TIMEOUT, tries=POLL_TRIES,
+                wait=POLL_WAIT))
         except Exception:
             return None            # unreachable board or a partial reply: try again later
         return await self.handle(data)

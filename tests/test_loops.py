@@ -28,7 +28,7 @@ class _Board:
         self.fails = set()
         self.sent = []
 
-    def command(self, line):
+    def command(self, line, **kw):        # the real client takes timeout/tries/wait
         self.sent.append(line)
         op = line.split()[0]
         if op in self.fails:

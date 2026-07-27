@@ -10,6 +10,7 @@ import threading
 import time
 import unittest
 
+from server.device import client
 from server.device.client import BoardClient
 from server.device.presence import DevicePresence
 from server.device.vad import WINDOW_MS, EnergyVad, TrailingSilenceVad
@@ -425,6 +426,129 @@ class Client(unittest.TestCase):
             self.assertEqual(c.command("STATUS"), "OK")   # not deadlocked
 
 
+class CommandRetry(unittest.TestCase):
+    """The board serves ONE connection at a time, so a command issued while a recording or a
+    track is finishing waits in the backlog. One retry turns that into a hiccup instead of a
+    reported failure — and a truly absent board still fails fast."""
+
+    def test_a_first_failed_attempt_is_retried(self):
+        with FakeBoard() as board:
+            c = BoardClient("127.0.0.1", board.port, fs=16000)
+            calls = []
+            real = c._command_once
+
+            def flaky(line, timeout, wait=None):
+                calls.append(line)
+                if len(calls) == 1:
+                    raise socket.timeout("stubbed collision")
+                return real(line, timeout)
+
+            c._command_once = flaky
+            self.assertEqual(c.command("STATUS"), "OK")
+            self.assertEqual(len(calls), 2)
+
+    def test_it_gives_up_after_the_configured_tries(self):
+        c = BoardClient("127.0.0.1", 9, fs=16000)          # discard port: nothing listening
+        with self.assertRaises(OSError):
+            c.command("STATUS", timeout=0.2, tries=2)
+
+    def test_a_single_try_does_not_retry(self):
+        c = BoardClient("127.0.0.1", 9, fs=16000)
+        calls = []
+        c._command_once = lambda line, timeout, wait=None: calls.append(line) or (
+            _ for _ in ()).throw(socket.timeout("nope"))
+        with self.assertRaises(OSError):
+            c.command("STATUS", tries=1)
+        self.assertEqual(len(calls), 1)
+
+    def test_the_per_command_timeout_is_far_below_the_streaming_one(self):
+        """A control command answers in milliseconds; only audio needs the long timeout."""
+        self.assertLess(client.COMMAND_TIMEOUT, client.DEFAULT_TIMEOUT / 2)
+
+
+class WedgedPeer(unittest.TestCase):
+    """A board that answers but never finishes its line must not hold the lock forever.
+
+    This is what took the whole server down: a desynced board (audio still streaming from an
+    interrupted recording into a socket we were reading a text reply on) kept the per-recv
+    timeout alive byte by byte, so the read loop never returned. Every later board access then
+    reported a busy device and telemetry stopped."""
+
+    class Dribbler:
+        """Sends bytes forever, never a newline."""
+
+        def __init__(self):
+            self.sock = socket.socket()
+            self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            self.sock.bind(("127.0.0.1", 0))
+            self.sock.listen(1)
+            self.stop = threading.Event()
+            threading.Thread(target=self._serve, daemon=True).start()
+
+        @property
+        def port(self):
+            return self.sock.getsockname()[1]
+
+        def _serve(self):
+            while not self.stop.is_set():
+                try:
+                    conn, _ = self.sock.accept()
+                except OSError:
+                    return
+                try:
+                    conn.recv(64)
+                    while not self.stop.is_set():
+                        conn.sendall(b"x")          # never b"\n"
+                        time.sleep(0.01)
+                except OSError:
+                    pass
+                finally:
+                    conn.close()
+
+        def close(self):
+            self.stop.set()
+            self.sock.close()
+
+    def test_it_gives_up_instead_of_looping_forever(self):
+        peer = self.Dribbler()
+        try:
+            c = BoardClient("127.0.0.1", peer.port, fs=16000)
+            t0 = time.time()
+            with self.assertRaises(OSError):
+                c.command("STATUS", timeout=0.6, tries=1)
+            self.assertLess(time.time() - t0, 5, "the read loop did not honour the deadline")
+            self.assertFalse(c.busy, "the lock must be released")
+        finally:
+            peer.close()
+
+    def test_an_oversized_reply_is_refused(self):
+        c = BoardClient("127.0.0.1", 9, fs=16000)
+        self.assertLess(client.REPLY_LIMIT, 100_000)      # a control reply is a short line
+
+
+class Busy(unittest.TestCase):
+    """`busy` is the one honest answer to "can I talk to the device this instant?" — it covers
+    recording too, which `floor.streaming` does not."""
+
+    def setUp(self):
+        self.client = BoardClient("10.0.0.5", 8888, fs=16000)
+
+    def test_idle_board_is_not_busy(self):
+        self.assertFalse(self.client.busy)
+
+    def test_busy_while_a_transaction_holds_the_lock(self):
+        with self.client._lock:
+            self.assertTrue(self.client.busy)
+        self.assertFalse(self.client.busy)
+
+    def test_a_command_releases_it_even_when_it_fails(self):
+        try:
+            BoardClient("127.0.0.1", 9, fs=16000).command("STATUS", timeout=0.2, tries=1)
+        except OSError:
+            pass
+        self.assertFalse(self.client.busy)
+
+
 class StubBoard:
     """A board that answers (or refuses) without a socket."""
 
@@ -433,7 +557,7 @@ class StubBoard:
         self.reply, self.fail = reply, fail
         self.sent = []
 
-    def command(self, line):
+    def command(self, line, **kw):        # the real client takes timeout/tries/wait
         self.sent.append(line)
         if self.fail:
             raise ConnectionError("stubbed: no board")

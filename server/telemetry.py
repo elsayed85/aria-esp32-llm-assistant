@@ -19,6 +19,9 @@ import asyncio
 import json
 
 FIRST_DELAY = 1.0           # let the app finish starting before the first board round-trip
+POLL_WAIT = 0.4             # how long a poll waits for its turn on the wire before skipping
+POLL_TIMEOUT = 2.0          # and how long it waits for the answer: there's another poll in a
+POLL_TRIES = 1              # few seconds, so a miss must not hold the wire for a full retry
 
 
 class StatusPoller:
@@ -92,7 +95,11 @@ class StatusPoller:
     async def poll_status(self):
         """Query the board once and broadcast a parsed snapshot."""
         try:
-            data = json.loads(await asyncio.to_thread(self.board.command, "STATUS"))
+            # A short wait, not the default: this runs every few seconds, so if the wire is
+            # busy it should stand aside and try again next cycle rather than queue.
+            data = json.loads(await asyncio.to_thread(
+                self.board.command, "STATUS", timeout=POLL_TIMEOUT, tries=POLL_TRIES,
+                wait=POLL_WAIT))
             data["connected"] = True
         except Exception:
             data = {"connected": False}
@@ -110,7 +117,9 @@ class StatusPoller:
         """Refresh the board's own clock reading. Failure is silent: the dashboard keeps
         ticking the last one locally, which is better than a scary toast every cycle."""
         try:
-            rtc = json.loads(await asyncio.to_thread(self.board.command, "RTC"))
+            rtc = json.loads(await asyncio.to_thread(
+                self.board.command, "RTC", timeout=POLL_TIMEOUT, tries=POLL_TRIES,
+                wait=POLL_WAIT))
         except Exception:
             return None
         self.last_rtc = rtc
