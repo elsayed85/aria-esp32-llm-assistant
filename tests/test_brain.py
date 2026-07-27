@@ -9,7 +9,7 @@ import anthropic
 import httpx
 
 from server import app as dashboard
-from server import state
+from server.states import StateMachine
 
 
 # ---- stub Anthropic response objects (only the attributes _claude reads) ----
@@ -38,15 +38,17 @@ class BrainBase(unittest.TestCase):
         self._history = list(dashboard.history)
         dashboard.history.clear()
         self._create = dashboard.claude.messages.create
-        # disarm the state contract: a tool round calls set_state_threadsafe, which
-        # would otherwise try to schedule onto whatever loop a previous test left behind
-        self._emit, self._loop = state._emit, state._loop
-        state._emit = state._loop = None
+        # a tool round drives state transitions; give the app a fresh, unconfigured
+        # machine so they are inert and can't reach a loop a previous test left behind
+        self._state = dashboard.state
+        dashboard.state = StateMachine()
+        dashboard.set_state_threadsafe = dashboard.state.set_threadsafe
         self.calls = []
 
     def tearDown(self):
         dashboard.claude.messages.create = self._create
-        state._emit, state._loop = self._emit, self._loop
+        dashboard.state = self._state
+        dashboard.set_state_threadsafe = self._state.set_threadsafe
         dashboard.history.clear()
         dashboard.history.extend(self._history)
 
@@ -192,7 +194,7 @@ class ToolRounds(BrainBase):
             dashboard._claude("time?")
         finally:
             dashboard.tool_registry.dispatch = orig
-        self.assertEqual(state.current(), "thinking")
+        self.assertEqual(dashboard.state.current(), "thinking")
 
 
 class ApiFailure(BrainBase):
@@ -230,7 +232,7 @@ class ApiFailure(BrainBase):
         finally:
             dashboard.tool_registry.dispatch = orig
         self.assertIn("can't reach the network", reply)
-        self.assertEqual(state.current(), "thinking")   # not left stuck on 'tool'
+        self.assertEqual(dashboard.state.current(), "thinking")   # not left stuck on 'tool'
 
 
 class SystemPrompt(unittest.TestCase):

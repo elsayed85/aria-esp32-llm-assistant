@@ -11,7 +11,7 @@ from pathlib import Path
 from starlette.testclient import TestClient
 
 from server import app as dashboard
-from server import state
+from server import states
 from server.audio import scratch
 
 from tests.support import IsolatedApp   # absolute: `unittest discover` loads these top-level
@@ -40,12 +40,12 @@ class Pages(ApiBase):
     def test_injected_contract_is_the_real_one(self):
         r = self.client.get("/")
         blob = r.text.split("window.__STATES__=", 1)[1].split(";</script>", 1)[0]
-        self.assertEqual(json.loads(blob), state.contract())
+        self.assertEqual(json.loads(blob), states.contract())
 
     def test_states_endpoint_matches_the_contract(self):
         r = self.client.get("/api/states")
         self.assertEqual(r.status_code, 200)
-        self.assertEqual(r.json(), state.contract())
+        self.assertEqual(r.json(), states.contract())
 
 
 class BoardTelemetry(ApiBase):
@@ -291,7 +291,7 @@ class Converse(ApiBase):
         r = self.client.post("/api/converse")
         self.assertEqual(r.status_code, 200)
         self.assertEqual(r.json(), {"text": "", "reply": ""})
-        self.assertEqual(state.current(), "idle")
+        self.assertEqual(dashboard.state.current(), "idle")
 
     def test_stop_listening_sets_the_flag(self):
         self.assertEqual(self.client.post("/api/stop_listening").json(), {"ok": True})
@@ -322,7 +322,7 @@ class WebSocketReplay(ApiBase):
     def test_replays_info_and_current_state(self):
         with self.client.websocket_connect("/ws") as ws:
             seen = self._drain_until(ws, "info", "state")
-            self.assertEqual(seen["state"]["state"], state.current())
+            self.assertEqual(seen["state"]["state"], dashboard.state.current())
 
     def test_replays_pending_alerts(self):
         dashboard._tool_set_timer({"minutes": 5, "label": "pasta"})

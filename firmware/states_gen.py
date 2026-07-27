@@ -1,4 +1,4 @@
-# AUTO-GENERATED from server/state.py by scripts/gen_states.py — DO NOT EDIT.
+# AUTO-GENERATED from server/states.py by scripts/gen_states.py — DO NOT EDIT.
 # Regenerate with: make check-states
 STATE_RGB = {
     'connecting': (34, 211, 238),

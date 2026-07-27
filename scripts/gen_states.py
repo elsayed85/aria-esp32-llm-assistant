@@ -1,8 +1,8 @@
 """Generate states_gen.py (the firmware's ring colours / auto-revert / valid state
-names) from the server state contract in server/state.py — the single source of truth.
+names) from the server state contract in server/states.py — the single source of truth.
 
 Keeps the device ring in lockstep with the dashboard: change a state's colour once in
-server/state.py, regenerate, reflash. The firmware imports the generated module; if it's
+server/states.py, regenerate, reflash. The firmware imports the generated module; if it's
 absent on the board the ring simply degrades to the idle rainbow (never crashes).
 
 Usage:
@@ -15,17 +15,17 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from server import state   # noqa: E402  (needs ROOT on the path first)
+from server import states  # noqa: E402  (needs ROOT on the path first)
 
 OUT = ROOT / "firmware" / "states_gen.py"
 
 
 def render():
-    c = state.contract()
+    c = states.contract()
     rgb = {n: tuple(d["rgb"]) for n, d in c.items()}
     board = tuple(sorted(n for n, d in c.items() if d["board"]))
     revert = {n: d["revert_ms"] for n, d in c.items() if d["revert_ms"]}
-    out = ["# AUTO-GENERATED from server/state.py by scripts/gen_states.py — DO NOT EDIT.",
+    out = ["# AUTO-GENERATED from server/states.py by scripts/gen_states.py — DO NOT EDIT.",
            "# Regenerate with: make check-states",
            "STATE_RGB = {"]
     out += ["    %r: %r," % (n, rgb[n]) for n in sorted(rgb)]

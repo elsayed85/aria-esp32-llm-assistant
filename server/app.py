@@ -25,8 +25,9 @@ from fastapi.staticfiles import StaticFiles
 from server import boardctl
 from server.config import cfg   # loads .env + config/*.yaml; the single source of truth
 from server.paths import ROOT   # repo root — anchors web/, alerts.json
-from server import state        # the UI state contract (single source of truth)
-from server.state import set_state, set_state_threadsafe
+from server import states       # the UI state contract (single source of truth)
+from server.bus import EventBus
+from server.states import StateMachine
 from server import tools as tool_registry   # one tool registry + dispatcher
 from server.tools import Tool
 from server.audio.dsp import normalize_pcm, wav_levels
@@ -94,7 +95,13 @@ library = MusicLibrary()
 # device/music/scheduler/speech tools are registered near the bottom of this file,
 # info + web tools register themselves in server/tools/.
 history = []          # Claude conversation memory
-clients = set()       # connected websockets
+bus = EventBus()      # fan-out to the connected dashboards
+# Logical UI state + its whole contract (names, colours, captions, board-forward,
+# auto-revert, watchdog limits) live in server/states.py — the single source of truth
+# shared with the browser (window.__STATES__) and the firmware.
+state = StateMachine()
+set_state = state.set                        # await this from the event loop
+set_state_threadsafe = state.set_threadsafe  # call this from a worker thread
 # "connected" = session intent: a device has been selected/adopted (the browser handshake,
 # /api/select, or _ensure_connected). "online" = last OBSERVED reachability, updated
 # whenever we actually talk to the board. They are separate because a user-driven
@@ -108,10 +115,8 @@ active = {"ip": boardctl.HOST, "port": boardctl.PORT, "connected": False, "onlin
 def _device_available():
     """True unless we have positive evidence the board is unreachable."""
     return bool(active.get("connected")) and active.get("online") is not False
-# Logical UI state + its whole contract (names, colours, captions, board-forward,
-# auto-revert, watchdog limits) live in server/state.py — the single source of truth
-# shared with the browser (window.__STATES__) and firmware. Drive it with set_state /
-# set_state_threadsafe; read it with state.current()/age()/stuck_limit().
+
+
 last_status = {}      # most recent board telemetry, replayed to newly-connected clients
 last_rtc = {}         # most recent board clock snapshot, likewise replayed
 _alerts = {}          # id -> {"id","fire_at","label"}: pending timers/alarms/reminders
@@ -171,13 +176,7 @@ def _probe(ip, port, t=3.0, tries=2):
     return False
 
 
-async def emit(t, **data):
-    msg = json.dumps({"t": t, "ts": round(time.time(), 3), **data})
-    for ws in list(clients):
-        try:
-            await ws.send_text(msg)
-        except Exception:
-            clients.discard(ws)
+emit = bus.emit               # await emit(type, **data) -> every connected dashboard
 
 
 # ---------- live telemetry poller ----------
@@ -235,7 +234,7 @@ async def _status_loop():
                 await _end_call()
             else:
                 await set_state("idle")
-        if clients:
+        if bus.watching:
             # Heartbeat the true UI state (WS-only, no board round-trip). If a 'state'
             # transition was dropped or delayed by a WiFi hiccup, this re-asserts the
             # real state within a cycle so the caption can't get stuck showing
@@ -409,13 +408,7 @@ def _board_cmd(line):
     return resp
 
 
-def _emit_soon(t, **data):
-    """Fire a WS event from a worker thread (schedules emit() on the main loop)."""
-    if MAIN_LOOP is not None:
-        try:
-            asyncio.run_coroutine_threadsafe(emit(t, **data), MAIN_LOOP)
-        except Exception:
-            pass
+_emit_soon = bus.emit_threadsafe   # publish from a worker thread (tool handlers)
 
 
 def _clampi(v, lo, hi, default):
@@ -1122,7 +1115,8 @@ async def _respond(text):
 async def _capture_loop():
     global MAIN_LOOP
     MAIN_LOOP = asyncio.get_running_loop()
-    state.configure(emit, MAIN_LOOP, _board_cmd)   # wire the state contract to the WS + board
+    bus.bind(MAIN_LOOP)                            # let worker threads publish events
+    state.configure(bus, MAIN_LOOP, _board_cmd)    # wire transitions to the bus + board
     _load_alerts()                       # re-arm timers/alarms/reminders that outlived a restart
     asyncio.create_task(_status_loop())
     asyncio.create_task(_button_loop())
@@ -1133,16 +1127,16 @@ async def index():
     # The one dashboard — the "living orb" UI (web/index.html + web/assets/*),
     # served fresh per request so HTML/CSS/JS edits need only a browser refresh.
     # We inject window.__STATES__ (the state contract) so the UI's captions, colours,
-    # and animation come from the single source of truth (server/state.py).
+    # and animation come from the single source of truth (server/states.py).
     html = (ROOT / "web" / "index.html").read_text()
-    inject = "<script>window.__STATES__=%s;</script>" % json.dumps(state.contract())
+    inject = "<script>window.__STATES__=%s;</script>" % json.dumps(states.contract())
     return HTMLResponse(html.replace("</head>", inject + "</head>", 1))
 
 
 @app.get("/api/states")
 async def api_states():
     """The UI state contract (single source of truth) — for tooling / the states lint."""
-    return state.contract()
+    return states.contract()
 
 
 @app.get("/api/alerts")
@@ -1181,34 +1175,40 @@ async def api_alert_cancel(aid: int):
     return {"ok": False}
 
 
+async def _replay(ws):
+    """Bring a freshly connected dashboard fully up to date.
+
+    Everything the UI shows is event-driven, so a reconnect (or a tab reopened after a
+    WiFi drop) has to be told the current truth or it would sit on its defaults — this is
+    what stops the caption showing "Ready" while the device is mid-call, and the tiles
+    sitting blank until the next poll cycle.
+    """
+    await bus.send_one(ws, "info", msg="connected to dashboard")
+    await bus.send_one(ws, "state", state=state.current())
+    if _call_active:
+        await bus.send_one(ws, "call", active=True)
+    if last_status:
+        await bus.send_one(ws, "status", **last_status)
+    if last_rtc:
+        await bus.send_one(ws, "rtc", **last_rtc)
+    if _alerts or _ringing:                      # fill the timer panel right away
+        await bus.send_one(ws, "alerts", items=_alerts_payload())
+    ms = _music_state()                          # re-show the media card mid-track
+    if ms.get("track"):
+        await bus.send_one(ws, "nowplaying", **ms)
+        await bus.send_one(ws, "nowprogress", pos=ms["pos"], total=ms["total"])
+
+
 @app.websocket("/ws")
 async def ws_endpoint(ws: WebSocket):
     await ws.accept()
-    clients.add(ws)
-    await ws.send_text(json.dumps({"t": "info", "ts": time.time(), "msg": "connected to dashboard"}))
-    # Replay the current UI state + call flag so a reconnect (or a tab reopened after a
-    # WiFi drop) shows the real state immediately instead of defaulting to idle.
-    await ws.send_text(json.dumps({"t": "state", "ts": time.time(), "state": state.current()}))
-    if _call_active:
-        await ws.send_text(json.dumps({"t": "call", "ts": time.time(), "active": True}))
-    # Replay the latest telemetry so a freshly opened tab fills its tiles at once
-    # instead of waiting for the next poll cycle.
-    if last_status:
-        await ws.send_text(json.dumps({"t": "status", "ts": time.time(), **last_status}))
-    if last_rtc:
-        await ws.send_text(json.dumps({"t": "rtc", "ts": time.time(), **last_rtc}))
-    if _alerts or _ringing:                      # fill the timer panel right away
-        await ws.send_text(json.dumps({"t": "alerts", "ts": time.time(), "items": _alerts_payload()}))
-    _ms = _music_state()                         # replay now-playing so a tab refreshed mid-track
-    if _ms.get("track"):                         # re-shows the media card instead of hiding it
-        await ws.send_text(json.dumps({"t": "nowplaying", "ts": time.time(), **_ms}))
-        await ws.send_text(json.dumps({"t": "nowprogress", "ts": time.time(),
-                                       "pos": _ms["pos"], "total": _ms["total"]}))
+    bus.add(ws)
+    await _replay(ws)
     try:
         while True:
             await ws.receive_text()
     except WebSocketDisconnect:
-        clients.discard(ws)
+        bus.discard(ws)
 
 
 @app.get("/api/board/{what}")
