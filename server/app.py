@@ -23,6 +23,8 @@ from server.paths import ROOT   # repo root — anchors web/, alerts.json
 from server import states       # the UI state contract (single source of truth)
 from server.bus import EventBus
 from server.states import StateMachine
+from server.buttons import ButtonWatcher
+from server.telemetry import StatusPoller
 from server.tools import (EndCallTool, SpeakTextTool, ToolRegistry, WebSearchTool,
                           alert_tools, clamp_int, device_tools, info_tools, music_tools)
 from server.audio.convert import to_board_wav
@@ -139,84 +141,13 @@ scheduler = AlertScheduler(bus, state, board, floor, speak=turns.speak,
                            tz=cfg.server.home.tz)
 
 
-# ---------------------------------------------------------------------------
-# Runtime state still owned by this module (each moves out in a later step).
-# ---------------------------------------------------------------------------
-last_status = {}      # most recent board telemetry, replayed to newly-connected clients
-last_rtc = {}         # most recent board clock snapshot, likewise replayed
-MAIN_LOOP = None       # captured on startup so worker threads can schedule alerts
 emit = bus.emit               # await emit(type, **data) -> every connected dashboard
-
-
-# ---------- live telemetry poller ----------
-# The board is pull-only (it answers STATUS/RTC over TCP, it never pushes), so a
-# single server-side loop queries it and fans the result out over the WebSocket.
-# Browsers no longer HTTP-poll: the dashboard tiles update straight from these
-# pushes, and the clock/uptime tick locally in between for a live feel.
-STATUS_POLL = cfg.server.timing.status_poll   # seconds between board telemetry queries
-RTC_EVERY = cfg.server.timing.rtc_every       # refresh the on-board clock every Nth poll
-
-
-async def _emit_status():
-    """Query the board once and broadcast a parsed telemetry snapshot."""
-    try:
-        raw = await asyncio.to_thread(board.command, "STATUS")
-        data = json.loads(raw)
-        data["connected"] = True
-    except Exception:
-        data = {"connected": False}
-    presence.observe(data["connected"])       # the freshest reachability signal we get
-    # Carry the call flag so the dashboard can self-heal a stuck "In call" UI if it
-    # ever missed the call=False event (e.g. a device-side hang-up during a WS hiccup).
-    # This loop only runs when NOT in a call, so this is always False here — used purely
-    # to clear a lingering call UI, never to toggle one mid-call.
-    data["call"] = call.active
-    last_status.clear()
-    last_status.update(data)
-    await emit("status", **data)
-
-
-async def _emit_rtc():
-    try:
-        rtc = json.loads(await asyncio.to_thread(board.command, "RTC"))
-    except Exception:
-        return
-    last_rtc.clear()
-    last_rtc.update(rtc)
-    await emit("rtc", **rtc)
-
-
-async def _status_loop():
-    """Push telemetry while someone's watching and the board is free. Skipping when
-    no client is connected keeps us off a weak-WiFi board that nobody's looking at;
-    skipping unless idle keeps STATUS from queuing behind a live call/playback."""
-    n = 0
-    await asyncio.sleep(1.0)
-    while True:
-        # Watchdog: a short-lived state that never advances = a turn hung on the flaky
-        # board/WiFi. Force back to idle (and end a dead call) so the caption recovers
-        # on its own instead of sitting on "Listening"/"Thinking" forever.
-        _stuck_limit = state.stuck_limit()
-        if _stuck_limit and state.age() > _stuck_limit:
-            await emit("error", msg="recovered a stuck '%s' — check the device/WiFi" % state.current())
-            if call.active:
-                await call.end()
-            else:
-                await set_state("idle")
-        if bus.watching:
-            # Heartbeat the true UI state (WS-only, no board round-trip). If a 'state'
-            # transition was dropped or delayed by a WiFi hiccup, this re-asserts the
-            # real state within a cycle so the caption can't get stuck showing
-            # 'listening'/'speaking' when the device isn't. The browser ignores a
-            # re-assert of the state it already shows, so there's no flicker.
-            await emit("state", state=state.current())
-            idle = state.current() == "idle" and not call.active and not floor.streaming
-            if presence.connected and idle:
-                await _emit_status()
-                if n % RTC_EVERY == 0:
-                    await _emit_rtc()
-                n += 1
-        await asyncio.sleep(STATUS_POLL)
+# The two background loops: telemetry out to the browsers, button presses in from the board.
+# Both own their own cadence and state; the app only starts them.
+poller = StatusPoller(board, bus, state, presence, floor, call,
+                      period=cfg.server.timing.status_poll,
+                      rtc_every=cfg.server.timing.rtc_every)
+buttons = ButtonWatcher(board, bus, state, floor, call, scheduler, turns, brain)
 
 
 # ---------- the tools Claude can call ----------
@@ -234,15 +165,19 @@ tools.add(*music_tools(library, player, presence),
 
 # ---------- routes ----------
 @app.on_event("startup")
-async def _capture_loop():
-    global MAIN_LOOP
-    MAIN_LOOP = asyncio.get_running_loop()
-    bus.bind(MAIN_LOOP)                            # let worker threads publish events
-    state.configure(bus, MAIN_LOOP, presence.command)   # wire transitions to bus + board
-    scheduler.bind(MAIN_LOOP)            # worker threads can arm alerts from tools
+async def _startup():
+    """Bind everything that needs the running loop, then start the two background loops.
+
+    Worker threads (tool handlers, the LLM thread) publish events and arm alerts by
+    marshalling onto this loop, so it has to be captured once it exists — not at import.
+    """
+    loop = asyncio.get_running_loop()
+    bus.bind(loop)                                 # let worker threads publish events
+    state.configure(bus, loop, presence.command)   # wire transitions to the bus + board
+    scheduler.bind(loop)                 # worker threads can arm alerts from tools
     scheduler.load()                     # re-arm alerts that outlived a restart
-    asyncio.create_task(_status_loop())
-    asyncio.create_task(_button_loop())
+    asyncio.create_task(poller.run())
+    asyncio.create_task(buttons.run())
 
 
 @app.get("/")
@@ -309,10 +244,10 @@ async def _replay(ws):
     await bus.send_one(ws, "state", state=state.current())
     if call.active:
         await bus.send_one(ws, "call", active=True)
-    if last_status:
-        await bus.send_one(ws, "status", **last_status)
-    if last_rtc:
-        await bus.send_one(ws, "rtc", **last_rtc)
+    if poller.last_status:
+        await bus.send_one(ws, "status", **poller.last_status)
+    if poller.last_rtc:
+        await bus.send_one(ws, "rtc", **poller.last_rtc)
     if scheduler.pending or scheduler.ringing:   # fill the timer panel right away
         await bus.send_one(ws, "alerts", items=scheduler.payload())
     ms = player.snapshot()                       # re-show the media card mid-track
@@ -442,98 +377,6 @@ async def api_converse():
     reply = await turns.respond(text)
     await set_state("idle")
     return {"text": text, "reply": reply}
-
-
-# ---------- hardware buttons (press-to-talk) ----------
-# The board latches presses locally; we poll BTNGET while idle. K2/BOOT start a voice
-# turn (listen -> reply); K1/K3 nudge volume (applied on-board). This is what makes it
-# usable with no laptop interaction: press and talk.
-
-
-async def _button_converse():
-    """One press-to-talk turn: listen -> respond. Feedback is sound + colour together:
-    a 'go' beep on listen (firmware), reactive green/violet waves while you talk / it
-    speaks, and an audible low tone + red blink if nothing was caught."""
-    try:
-        text = await turns.listen_ptt()   # beep cue -> capture from t0 -> normalize -> Whisper (fast)
-        if not text:
-            await asyncio.to_thread(board.command, "TONE 300 150")   # audible 'didn't catch'
-            await set_state("error")                                # red blink (auto-reverts to idle)
-            await emit("you", text="(didn't catch that — press again)")
-            await asyncio.sleep(1.7)         # let the board's error blink play (auto-reverts ~1.6s)
-            if state.current() == "error":   # then release the button-loop gate so the next press is heard
-                await set_state("idle")
-            return
-        await emit("you", text=text)
-        await turns.respond(text)
-        await set_state("idle")
-    except Exception as e:
-        await emit("error", msg="button talk: %s" % e)
-        await set_state("idle")
-
-
-async def _button_reset():
-    """BOOT button = start a new conversation (clear the LLM memory), with a
-    confirming tone + green success ring."""
-    brain.forget()
-    try:
-        await asyncio.to_thread(board.command, "TONE 660 100")
-    except Exception:
-        pass
-    await set_state("success")     # green swell confirmation
-    await emit("info", msg="🆕 new conversation — memory cleared")
-    await asyncio.sleep(1.3)        # let the success swell play (board auto-reverts ~1.2s)
-    if state.current() == "success":   # then release the button-loop gate so the next talk press is heard
-        await set_state("idle")
-
-
-async def _button_loop():
-    """Poll the board's latched button events while idle and act on a press. Polls fast
-    (0.25s) right after any activity, then eases to 0.8s when nothing's happening — this
-    cuts idle TCP churn/contention on the weak-WiFi board. Presses are latched on-board,
-    so a slower idle poll never misses one, it just adds a little pickup latency."""
-    await asyncio.sleep(2.0)
-    try:                                              # drain any button latched on the board
-        await asyncio.to_thread(board.command, "BTNGET")   # BEFORE we start acting on presses,
-    except Exception:                                 # so a latch left over from before a server
-        pass                                          # restart doesn't fire a spurious turn on boot
-    fast_until = 0.0
-    while True:
-        await asyncio.sleep(0.25 if time.time() < fast_until else 0.8)
-        if state.current() != "idle" or call.active or floor.streaming:
-            fast_until = time.time() + 10      # activity now -> poll snappily once it frees up
-            continue                           # half-duplex: don't poll mid-turn
-        try:
-            data = json.loads(await asyncio.to_thread(board.command, "BTNGET"))
-        except Exception:
-            continue
-        btn = data.get("btn")
-        if btn and call.swallowing():
-            # phantom latch left by a just-ended call/record (the firmware can't tell our
-            # mic-socket close from a real K2 press). Consume it once so it doesn't
-            # spontaneously start a turn/call — the #1 "orb shows speaking on its own" bug.
-            call.consume_swallow()
-            fast_until = time.time() + 3
-            continue
-        if btn:
-            fast_until = time.time() + 10      # a press -> stay responsive for quick follow-ups
-        if scheduler.any_ringing:              # a timer is sounding -> ANY press just dismisses it
-            if btn:
-                scheduler.dismiss()
-                await emit("info", msg="⏰ Dismissed")
-            continue                           # don't also treat the press as talk/volume/etc.
-        # Reflect every press on the dashboard with what it means (info -> on-screen toast).
-        if btn == "k1":                        # volume already applied on-board; just report it
-            await emit("info", msg="🔉 Volume down → %d%%" % data.get("vol", 0))
-        elif btn == "k3":
-            await emit("info", msg="🔊 Volume up → %d%%" % data.get("vol", 0))
-        elif btn == "k2":                      # tap = one talk turn
-            await emit("info", msg="🎤 Talk — listening for one turn")
-            asyncio.create_task(_button_converse())
-        elif btn == "call":                    # K2 held ~0.7s = start a hands-free call
-            await call.start()                # the call loop announces "📞 call started"
-        elif btn == "boot":                    # new conversation
-            asyncio.create_task(_button_reset())   # announces "🆕 new conversation — memory cleared"
 
 
 @app.post("/api/call/start")
