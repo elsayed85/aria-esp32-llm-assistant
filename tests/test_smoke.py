@@ -16,6 +16,8 @@ from server import agent_tools
 from server import app as dashboard   # the app module (was top-level dashboard.py)
 from server import musiclib           # local music library helpers
 
+from tests.support import IsolatedApp   # absolute: `unittest discover` loads these top-level
+
 
 class PureHelpers(unittest.TestCase):
     """String/scoring/parsing helpers — no I/O."""
@@ -131,22 +133,12 @@ class StateContract(unittest.TestCase):
         self.assertEqual(state.current(), "idle")
 
 
-class AppBoot(unittest.TestCase):
+class AppBoot(IsolatedApp, unittest.TestCase):
     """FastAPI app boots and the WS replays the current state on connect.
 
-    The board is stubbed so startup loops never hit the network.
+    `IsolatedApp` stubs the board so startup loops never hit the network, and redirects
+    alert persistence at a temp file so a test run can't rewrite the live alerts.json.
     """
-
-    def setUp(self):
-        self._orig_cmd = dashboard.boardctl.cmd
-
-        def _no_board(*_a, **_k):
-            raise ConnectionError("stubbed: no board in tests")
-
-        dashboard.boardctl.cmd = _no_board
-
-    def tearDown(self):
-        dashboard.boardctl.cmd = self._orig_cmd
 
     def test_dashboard_page_served(self):
         from starlette.testclient import TestClient

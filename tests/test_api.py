@@ -1,0 +1,289 @@
+"""HTTP + WebSocket surface.
+
+Pins every route's contract before they are split into `server/api/*` routers. The board
+is unreachable and no LLM/TTS call is made, so this exercises the real handlers offline —
+including the honest degradation paths (502 / 503 / 404) that the dashboard relies on.
+"""
+import json
+import unittest
+
+from starlette.testclient import TestClient
+
+from server import app as dashboard
+from server import state
+
+from tests.support import IsolatedApp   # absolute: `unittest discover` loads these top-level
+
+
+class ApiBase(IsolatedApp, unittest.TestCase):
+
+    def setUp(self):
+        super().setUp()
+        self.client = TestClient(dashboard.app)
+        self.client.__enter__()          # runs the startup hook
+
+    def tearDown(self):
+        self.client.__exit__(None, None, None)
+        super().tearDown()
+
+
+class Pages(ApiBase):
+
+    def test_dashboard_is_served_with_the_contract_injected(self):
+        r = self.client.get("/")
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("window.__STATES__", r.text)
+        self.assertIn("</head>", r.text)
+
+    def test_injected_contract_is_the_real_one(self):
+        r = self.client.get("/")
+        blob = r.text.split("window.__STATES__=", 1)[1].split(";</script>", 1)[0]
+        self.assertEqual(json.loads(blob), state.contract())
+
+    def test_states_endpoint_matches_the_contract(self):
+        r = self.client.get("/api/states")
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.json(), state.contract())
+
+
+class BoardTelemetry(ApiBase):
+
+    def test_unknown_read_is_404(self):
+        self.assertEqual(self.client.get("/api/board/nope").status_code, 404)
+
+    def test_unreachable_board_is_502_not_a_crash(self):
+        for what in ("status", "scan", "rtc"):
+            r = self.client.get("/api/board/" + what)
+            self.assertEqual(r.status_code, 502, what)
+            self.assertIn("error", r.json())
+
+    def test_busy_board_reports_503_rather_than_a_fake_failure(self):
+        """While music/speech owns the half-duplex board, telemetry is paused."""
+        dashboard._dispatching = True
+        try:
+            r = self.client.get("/api/board/status")
+            self.assertEqual(r.status_code, 503)
+            self.assertTrue(r.json()["busy"])
+        finally:
+            dashboard._dispatching = False
+
+
+class DirectBoardControls(ApiBase):
+
+    # BUG(B15): unlike /api/board/{what} (which returns a clean 502), these four routes
+    # have no try/except, so an unreachable board escapes as an unhandled HTTP 500 and
+    # the dashboard shows a bare "HTTP 500" toast. Asserted as-is here; fixed in Step 1,
+    # where this test flips to expecting a handled response.
+    def test_unreachable_board_currently_escapes_as_500(self):
+        for path, body in (("/api/led", {"r": 1, "g": 2, "b": 3}),
+                           ("/api/tone", {"freq": 880, "ms": 100}),
+                           ("/api/vol", {"v": 50}),
+                           ("/api/gain", {"g": 12})):
+            with self.assertRaises(ConnectionError, msg=path):
+                self.client.post(path, json=body)
+
+    def test_commands_are_forwarded_in_the_wire_format(self):
+        for path, body, wire in (("/api/led", {"r": 10, "g": 20, "b": 30}, "LED 10 20 30"),
+                                 ("/api/vol", {"v": 55}, "VOL 55"),
+                                 ("/api/gain", {"g": 9}, "GAIN 9"),
+                                 ("/api/tone", {"freq": 440, "ms": 50}, "TONE 440 50")):
+            try:
+                self.client.post(path, json=body)
+            except ConnectionError:
+                pass                       # see B15 above; we only care about the wire text
+            self.assertIn(wire, self.board_calls)
+
+
+class Devices(ApiBase):
+
+    def test_lists_the_wifi_board_as_default(self):
+        d = self.client.get("/api/devices").json()
+        wifi = [x for x in d["devices"] if x["kind"] == "wifi"]
+        self.assertEqual(len(wifi), 1)
+        self.assertTrue(wifi[0]["default"])
+        self.assertFalse(wifi[0]["online"])            # probe stubbed offline
+        self.assertIn("active", d)
+
+    def test_select_points_control_at_a_board_and_marks_it_connected(self):
+        orig = (dashboard.boardctl.HOST, dashboard.boardctl.PORT)
+        try:
+            r = self.client.post("/api/select", json={"ip": "10.0.0.9", "port": 9999})
+            self.assertEqual(r.json(), {"ok": True, "ip": "10.0.0.9", "port": 9999})
+            self.assertEqual(dashboard.boardctl.HOST, "10.0.0.9")
+            self.assertTrue(dashboard.active["connected"])
+        finally:
+            dashboard.boardctl.set_target(*orig)
+
+    def test_streaming_board_is_reported_online_without_probing(self):
+        """A probe would time out and could disrupt playback, so it's skipped."""
+        dashboard._dispatching = True
+        try:
+            d = self.client.get("/api/devices").json()
+            self.assertTrue([x for x in d["devices"] if x["kind"] == "wifi"][0]["online"])
+        finally:
+            dashboard._dispatching = False
+
+
+class Alerts(ApiBase):
+
+    def test_empty_list(self):
+        self.assertEqual(self.client.get("/api/alerts").json(), {"items": []})
+
+    def test_pending_timer_appears(self):
+        dashboard._tool_set_timer({"minutes": 5, "label": "pasta"})
+        items = self.client.get("/api/alerts").json()["items"]
+        self.assertEqual(len(items), 1)
+        self.assertIn("pasta", items[0]["label"])
+
+    def test_dismiss_with_nothing_ringing(self):
+        self.assertEqual(self.client.post("/api/alerts/dismiss").json(), {"dismissed": 0})
+
+    def test_cancel_unknown_id(self):
+        self.assertEqual(self.client.post("/api/alerts/424242/cancel").json(), {"ok": False})
+
+    def test_cancel_pending_id(self):
+        dashboard._tool_set_timer({"minutes": 5})
+        aid = next(iter(dashboard._alerts))
+        self.assertEqual(self.client.post("/api/alerts/%d/cancel" % aid).json(), {"ok": True})
+        self.assertEqual(dashboard._alerts, {})
+
+    def test_snooze_with_nothing_ringing(self):
+        r = self.client.post("/api/alerts/snooze", json={"minutes": 7}).json()
+        self.assertEqual(r, {"snoozed": 0, "minutes": 7})
+
+    def test_snooze_clamps_out_of_range_minutes(self):
+        """Out-of-range clamps to the bounds; only junk falls back to the default."""
+        self.assertEqual(self.client.post("/api/alerts/snooze",
+                                          json={"minutes": 9999}).json()["minutes"], 180)
+        self.assertEqual(self.client.post("/api/alerts/snooze",
+                                          json={"minutes": 0}).json()["minutes"], 1)
+
+
+class Music(ApiBase):
+
+    def test_state_shape(self):
+        s = self.client.get("/api/music").json()
+        self.assertEqual(set(s), {"track", "artist", "title", "art", "queue",
+                                  "paused", "shuffle", "repeat", "pos", "total"})
+
+    def test_library_listing(self):
+        r = self.client.get("/api/music/library").json()
+        self.assertIn("tracks", r)
+        self.assertIsInstance(r["tracks"], list)
+
+    def test_artwork_404s_when_nothing_is_playing(self):
+        self.assertEqual(self.client.get("/api/music/artwork").status_code, 404)
+
+    def test_play_unknown_track_404s_with_the_catalogue(self):
+        r = self.client.post("/api/music/play", json={"track": "zzqq nonexistent wobble"})
+        self.assertEqual(r.status_code, 404)
+        self.assertIn("tracks", r.json())
+
+    def test_transport_actions_answer_with_the_current_state(self):
+        r = self.client.post("/api/music/stop")
+        self.assertEqual(r.status_code, 200)
+        body = r.json()
+        self.assertTrue(body["ok"])
+        self.assertIn("msg", body)
+        self.assertIn("track", body)
+
+    def test_shuffle_toggle_round_trips(self):
+        before = self.client.get("/api/music").json()["shuffle"]
+        self.client.post("/api/music/shuffle")
+        self.assertNotEqual(self.client.get("/api/music").json()["shuffle"], before)
+        self.client.post("/api/music/shuffle")
+        self.assertEqual(self.client.get("/api/music").json()["shuffle"], before)
+
+    def test_start_with_an_empty_queue_is_harmless(self):
+        self.assertTrue(self.client.post("/api/music/start").json()["ok"])
+
+
+class PlayAudioUpload(ApiBase):
+
+    def test_empty_body_is_rejected(self):
+        r = self.client.post("/api/play_audio?ext=wav&name=x", content=b"")
+        self.assertEqual(r.status_code, 400)
+
+
+class Memory(ApiBase):
+
+    def test_reset_clears_conversation_history(self):
+        dashboard.history.extend([{"role": "user", "content": "x"},
+                                  {"role": "assistant", "content": "y"}])
+        self.assertEqual(self.client.post("/api/reset_memory").json(), {"ok": True})
+        self.assertEqual(dashboard.history, [])
+
+
+class Converse(ApiBase):
+    """A voice turn where nothing was heard must return cleanly to idle."""
+
+    def test_silence_returns_empty_and_resets_state(self):
+        r = self.client.post("/api/converse")
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.json(), {"text": "", "reply": ""})
+        self.assertEqual(state.current(), "idle")
+
+    def test_stop_listening_sets_the_flag(self):
+        self.assertEqual(self.client.post("/api/stop_listening").json(), {"ok": True})
+        self.assertTrue(dashboard._stop_listen)
+
+
+class WebSocketReplay(ApiBase):
+    """A reconnecting tab must be resynced from the server, not default to idle.
+
+    The replay burst is variable-length (call/status/rtc/alerts/nowplaying are all
+    conditional), so read only until the awaited types arrive — reading further would
+    block until the periodic telemetry heartbeat.
+    """
+
+    _MAX_REPLAY = 8          # info, state, call, status, rtc, alerts, nowplaying, nowprogress
+
+    def _drain_until(self, ws, *want):
+        seen = {}
+        for _ in range(self._MAX_REPLAY):
+            m = ws.receive_json()
+            seen.setdefault(m.get("t"), m)
+            if set(want) <= set(seen):
+                break
+        self.assertTrue(set(want) <= set(seen),
+                        "never replayed %s (saw %s)" % (set(want) - set(seen), sorted(seen)))
+        return seen
+
+    def test_replays_info_and_current_state(self):
+        with self.client.websocket_connect("/ws") as ws:
+            seen = self._drain_until(ws, "info", "state")
+            self.assertEqual(seen["state"]["state"], state.current())
+
+    def test_replays_pending_alerts(self):
+        dashboard._tool_set_timer({"minutes": 5, "label": "pasta"})
+        with self.client.websocket_connect("/ws") as ws:
+            seen = self._drain_until(ws, "alerts")
+            self.assertEqual(len(seen["alerts"]["items"]), 1)
+
+    def test_replays_the_call_flag_when_in_a_call(self):
+        dashboard._call_active = True
+        try:
+            with self.client.websocket_connect("/ws") as ws:
+                self.assertTrue(self._drain_until(ws, "call")["call"]["active"])
+        finally:
+            dashboard._call_active = False
+
+    def test_replays_now_playing_when_a_track_is_loaded(self):
+        dashboard._music_current = ("/nope/missing.mp3", "Missing Song")
+        try:
+            with self.client.websocket_connect("/ws") as ws:
+                seen = self._drain_until(ws, "nowplaying", "nowprogress")
+                self.assertEqual(seen["nowplaying"]["track"], "Missing Song")
+        finally:
+            dashboard._music_current = None
+
+    def test_every_replayed_frame_carries_a_type_and_timestamp(self):
+        with self.client.websocket_connect("/ws") as ws:
+            for _ in range(2):                   # the two unconditional frames
+                m = ws.receive_json()
+                self.assertIn("t", m)
+                self.assertIn("ts", m)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
