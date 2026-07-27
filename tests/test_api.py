@@ -71,28 +71,43 @@ class BoardTelemetry(ApiBase):
 
 class DirectBoardControls(ApiBase):
 
-    # BUG(B15): unlike /api/board/{what} (which returns a clean 502), these four routes
-    # have no try/except, so an unreachable board escapes as an unhandled HTTP 500 and
-    # the dashboard shows a bare "HTTP 500" toast. Asserted as-is here; fixed in Step 1,
-    # where this test flips to expecting a handled response.
-    def test_unreachable_board_currently_escapes_as_500(self):
-        for path, body in (("/api/led", {"r": 1, "g": 2, "b": 3}),
-                           ("/api/tone", {"freq": 880, "ms": 100}),
-                           ("/api/vol", {"v": 50}),
-                           ("/api/gain", {"g": 12})):
-            with self.assertRaises(ConnectionError, msg=path):
-                self.client.post(path, json=body)
+    ROUTES = (("/api/led", {"r": 10, "g": 20, "b": 30}, "LED 10 20 30"),
+              ("/api/vol", {"v": 55}, "VOL 55"),
+              ("/api/gain", {"g": 9}, "GAIN 9"),
+              ("/api/tone", {"freq": 440, "ms": 50}, "TONE 440 50"))
+
+    def test_unreachable_board_is_a_handled_502(self):
+        """Was B15: no try/except, so the board error escaped as an unhandled 500."""
+        for path, body, _ in self.ROUTES:
+            r = self.client.post(path, json=body)
+            self.assertEqual(r.status_code, 502, path)
+            self.assertFalse(r.json()["ok"], path)
+            self.assertIn("error", r.json(), path)
 
     def test_commands_are_forwarded_in_the_wire_format(self):
-        for path, body, wire in (("/api/led", {"r": 10, "g": 20, "b": 30}, "LED 10 20 30"),
-                                 ("/api/vol", {"v": 55}, "VOL 55"),
-                                 ("/api/gain", {"g": 9}, "GAIN 9"),
-                                 ("/api/tone", {"freq": 440, "ms": 50}, "TONE 440 50")):
-            try:
-                self.client.post(path, json=body)
-            except ConnectionError:
-                pass                       # see B15 above; we only care about the wire text
+        for path, body, wire in self.ROUTES:
+            self.client.post(path, json=body)
             self.assertIn(wire, self.board_calls)
+
+    def test_busy_board_reports_503_instead_of_blocking_on_the_lock(self):
+        """Was B13: these blocked on the TCP lock until the track ended."""
+        dashboard._dispatching = True
+        try:
+            for path, body, wire in self.ROUTES:
+                r = self.client.post(path, json=body)
+                self.assertEqual(r.status_code, 503, path)
+                self.assertTrue(r.json()["busy"], path)
+                self.assertNotIn(wire, self.board_calls)   # never reached the board
+        finally:
+            dashboard._dispatching = False
+
+    def test_failure_is_surfaced_on_the_event_bus(self):
+        """The dashboard learns why a control failed, not just that it did."""
+        with self.client.websocket_connect("/ws") as ws:
+            for _ in range(2):
+                ws.receive_json()                          # drain the replay burst
+            self.client.post("/api/vol", json={"v": 55})
+            self.assertEqual(ws.receive_json()["t"], "error")
 
 
 class Devices(ApiBase):

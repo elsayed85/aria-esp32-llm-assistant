@@ -24,7 +24,11 @@ for(const [n,s] of Object.entries(STATES)){
 
 async function post(url,body){try{
   const r=await fetch(url,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body||{})});
-  if(!r.ok) throw new Error('HTTP '+r.status); return await r.json();
+  const j=await r.json().catch(()=>null);
+  /* Surface the server's own explanation ("device is playing — controls paused") rather
+     than a bare "HTTP 503": the board routes answer 502/503 with an {error} body. */
+  if(!r.ok) throw new Error((j&&(j.error||j.detail))||('HTTP '+r.status));
+  return j;
 }catch(e){ toast(e.message); }}
 async function getj(url){ const r=await fetch(url); return await r.json(); }
 

@@ -1361,32 +1361,48 @@ async def board_read(what):
         return JSONResponse({"error": str(e)}, status_code=502)
 
 
+async def _board_write(op, line, echo):
+    """Run one fire-and-forget board command for the dashboard controls.
+
+    Mirrors what /api/board/{what} already did, which these four routes never had:
+      * refuse while the half-duplex board is streaming, instead of blocking on the TCP
+        lock until the track ends (or timing out after 20s) with the UI stuck waiting;
+      * turn an unreachable board into a handled 502 plus an `error` event, instead of
+        letting the exception escape as an unhandled 500 with a stack trace — the
+        dashboard's post() helper only surfaced that as a bare "HTTP 500" toast.
+    """
+    if _dispatching:
+        return JSONResponse({"ok": False, "busy": True,
+                             "error": "device is playing — controls paused "
+                                      "(K1/K3 adjust volume on the device)"},
+                            status_code=503)
+    try:
+        await asyncio.to_thread(boardctl.cmd, line)
+    except Exception as e:
+        await emit("error", msg="%s: %s" % (op, e))
+        return JSONResponse({"ok": False, "error": str(e)}, status_code=502)
+    await emit("board", op=op, data=echo)
+    return {"ok": True}
+
+
 @app.post("/api/led")
 async def api_led(r: int = Body(0), g: int = Body(0), b: int = Body(0)):
-    await asyncio.to_thread(boardctl.cmd, "LED %d %d %d" % (r, g, b))
-    await emit("board", op="LED", data="%d %d %d" % (r, g, b))
-    return {"ok": True}
+    return await _board_write("LED", "LED %d %d %d" % (r, g, b), "%d %d %d" % (r, g, b))
 
 
 @app.post("/api/tone")
 async def api_tone(freq: int = Body(880), ms: int = Body(400)):
-    await asyncio.to_thread(boardctl.cmd, "TONE %d %d" % (freq, ms))
-    await emit("board", op="TONE", data="%dHz %dms" % (freq, ms))
-    return {"ok": True}
+    return await _board_write("TONE", "TONE %d %d" % (freq, ms), "%dHz %dms" % (freq, ms))
 
 
 @app.post("/api/vol")
 async def api_vol(v: int = Body(70, embed=True)):
-    await asyncio.to_thread(boardctl.cmd, "VOL %d" % v)
-    await emit("board", op="VOL", data=str(v))
-    return {"ok": True}
+    return await _board_write("VOL", "VOL %d" % v, str(v))
 
 
 @app.post("/api/gain")
 async def api_gain(g: int = Body(12, embed=True)):
-    await asyncio.to_thread(boardctl.cmd, "GAIN %d" % g)
-    await emit("board", op="GAIN", data=str(g))
-    return {"ok": True}
+    return await _board_write("GAIN", "GAIN %d" % g, str(g))
 
 
 @app.post("/api/say")
