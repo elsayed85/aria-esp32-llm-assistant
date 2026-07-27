@@ -163,7 +163,7 @@ def es7210_set_gain(g):
         _e7u(0x43 + i, 0x0F, g)
 
 
-def es7210_init(gain_reg=12):   # 12 ~= 34.5 dB
+def es7210_init(gain_reg=12):   # gain STEP (reg 0x43-0x46, 4-bit), not dB: 12 ~= 34.5 dB
     _e7w(0x00, 0xFF); _e7w(0x00, 0x32); _e7w(0x01, 0x3F)
     _e7w(0x09, 0x30); _e7w(0x0A, 0x30)
     _e7w(0x23, 0x2A); _e7w(0x22, 0x0A); _e7w(0x20, 0x0A); _e7w(0x21, 0x2A)
@@ -187,7 +187,9 @@ def es7210_init(gain_reg=12):   # 12 ~= 34.5 dB
 mclk = PWM(Pin(MCLK_PIN), freq=FS * 256, duty_u16=32768)
 enable_amp()
 es8311_init(70)
-es7210_init(14)   # higher mic gain so quiet speech is picked up clearly
+es7210_init(14)   # step 14 = the top of the documented GAIN range (see the protocol
+#                   header above), not the 12 default: the array mics are far-field and
+#                   run quiet. The server still normalizes the level again before STT.
 set_leds(0, 0, 0)
 silence = bytearray(4096)
 BOOT_MS = time.ticks_ms()

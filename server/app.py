@@ -1022,7 +1022,10 @@ def _music_state():
 
 def _normalize_pcm(pcm):
     """Even out track-to-track loudness: scale toward a target RMS, but never clip.
-    Cheap peak/RMS pass in C (audioop); leaves already-loud masters essentially alone."""
+
+    This normalises in BOTH directions — a hot master is turned DOWN toward the target,
+    not passed through — with the gain clamped to 0.7x..4.0x so nothing is crushed or
+    boosted into noise. Cheap peak/RMS pass in C (audioop)."""
     try:
         rms = audioop.rms(pcm, 2) or 1
         peak = audioop.max(pcm, 2) or 1
