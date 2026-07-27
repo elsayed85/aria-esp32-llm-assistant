@@ -103,9 +103,11 @@ iot/
 │   ├── voice_server.py     #   deployed as :main.py (TCP :8888; audio + control/telemetry)
 │   ├── states_gen.py       #   GENERATED from server/states.py (make check-states)
 │   └── wifi_config.py      #   board WiFi creds (gitignored) + wifi_config.example.py
-├── web/                    # the ONE dashboard UI (no build step)
+├── web/                    # the ONE dashboard UI (ES modules, no build step)
 │   ├── index.html
-│   └── assets/{styles.css, app.js}
+│   └── assets/             #   main.js boots · orb{,2d,3d}.js + motion.js = the living orb
+│                           #   ws · state · chat · telemetry · devices · music · chrome
+│                           #   contract.js mirrors server/states.py · styles.css
 ├── config/                 # server.yaml (models, home, timing) + device.yaml (board ip/port, fs, hold_ms, wifi)
 ├── prompts/system.txt      # the LLM system prompt
 ├── scripts/gen_states.py   # regenerates firmware/states_gen.py from the contract

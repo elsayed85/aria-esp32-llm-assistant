@@ -115,12 +115,12 @@
     </div>
     <div class="sect-label">Controls</div>
     <div class="grp"><span>Speaker volume</span>
-      <div class="slider"><input type="range" id="vol" min="0" max="100" value="70" oninput="sliderFill(this)" onchange="post('/api/vol',{v:+this.value})"><span class="num" id="voln">70</span></div></div>
+      <div class="slider"><input type="range" id="vol" min="0" max="100" value="70" oninput="sliderFill(this)" onchange="setVolume(this.value)"><span class="num" id="voln">70</span></div></div>
     <div class="grp"><span>Microphone gain</span>
-      <div class="slider"><input type="range" id="gain" min="0" max="14" value="12" oninput="sliderFill(this)" onchange="post('/api/gain',{g:+this.value})"><span class="num" id="gainn">12</span></div></div>
+      <div class="slider"><input type="range" id="gain" min="0" max="14" value="12" oninput="sliderFill(this)" onchange="setGain(this.value)"><span class="num" id="gainn">12</span></div></div>
     <div class="row-btns">
       <button class="btn music" onclick="pickAudio()">♪ Play a file</button>
-      <button class="btn" onclick="post('/api/tone',{freq:880,ms:400})">🔔 Beep</button>
+      <button class="btn" onclick="playTone()">🔔 Beep</button>
       <button class="btn" onclick="scan()">🔍 Scan</button>
     </div>
     <input type="file" id="audioFile" accept="audio/*" style="display:none" onchange="uploadAudio(this)">
@@ -144,7 +144,10 @@
 
 <div id="toasts"></div>
 
-<script src="/assets/app.js"></script>
+<!-- ES modules: main.js boots, everything else is imported where it is used.
+     `type="module"` defers execution until the document is parsed, so the handlers
+     below are bound by the time anything can be clicked. -->
+<script type="module" src="/assets/main.js"></script>
 </body>
 </html>
 
