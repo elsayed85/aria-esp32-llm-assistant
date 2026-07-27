@@ -8,21 +8,14 @@ broadcasts a structured event for every step so the browser shows it all live.
 Run:  ./.venv/bin/python dashboard.py      (serves http://127.0.0.1:8000)
 """
 import asyncio
-import atexit
-import audioop
 import datetime
 import glob
-import itertools
 import json
 import random
 import re
-import shutil
 import socket
 import subprocess
-import tempfile
 import time
-import wave
-from pathlib import Path
 import anthropic
 import openai
 from fastapi import Body, FastAPI, Request, WebSocket, WebSocketDisconnect
@@ -31,11 +24,16 @@ from fastapi.staticfiles import StaticFiles
 
 from server import boardctl
 from server.config import cfg   # loads .env + config/*.yaml; the single source of truth
-from server.paths import ROOT   # repo root — anchors web/, music/, alerts.json
+from server.paths import ROOT   # repo root — anchors web/, alerts.json
 from server import state        # the UI state contract (single source of truth)
 from server.state import set_state, set_state_threadsafe
 from server import tools as tool_registry   # one tool registry + dispatcher
 from server.tools import Tool
+from server.audio.dsp import normalize_pcm, wav_levels
+from server.audio.scratch import discard, safe_ext, scratch
+from server.audio.stt import Transcriber
+from server.audio.tts import Speech
+from server.music.library import MusicLibrary
 
 try:
     from server import gemini_tts     # Gemini multilingual TTS for the speak_text tool
@@ -48,18 +46,6 @@ try:
 except Exception as _ge:
     gemini_ears = None
     print("gemini_ears unavailable, using energy VAD:", _ge)
-
-try:
-    from server import music_meta       # ID3/MP4 tag + cover-art reader (title/artist/artwork)
-except Exception as _mm:
-    music_meta = None
-    print("music_meta unavailable, using filenames:", _mm)
-
-try:
-    import yt_dlp           # optional: download songs into the library (add_to_library tool)
-except Exception as _yd:
-    yt_dlp = None
-    print("yt-dlp unavailable, add_to_library disabled:", _yd)
 
 app = FastAPI()
 # Static dashboard assets (CSS + JS modules). The HTML itself is served by index()
@@ -79,33 +65,6 @@ def _dbg(msg):
         print(msg)
 
 
-# ---------- temp audio scratch space ----------
-# Every stage writes a UNIQUE filename inside one private directory, then deletes it
-# when done. Previously a handful of fixed paths were shared: /api/play_audio converted
-# into /tmp/dash_music.wav — the very path the music player loads each track through —
-# and both listening paths wrote /tmp/dash_rec.wav, so a dashboard turn overlapping a
-# hardware button turn could read audio the other stage was mid-write on.
-SCRATCH_DIR = Path(tempfile.mkdtemp(prefix="aria-"))
-_scratch_seq = itertools.count()
-atexit.register(lambda: shutil.rmtree(SCRATCH_DIR, ignore_errors=True))
-
-
-def _scratch(name, ext="wav"):
-    """A fresh unique path in the private scratch dir, e.g. <tmp>/aria-x/rec-7.wav."""
-    return str(SCRATCH_DIR / ("%s-%d.%s" % (name, next(_scratch_seq), ext)))
-
-
-def _discard(*paths):
-    """Delete scratch files once their audio has been played or decoded into memory,
-    so a long session can't fill the disk (a 5-minute track is ~10 MB as 16k mono WAV)."""
-    for p in paths:
-        if p:
-            try:
-                Path(p).unlink()
-            except OSError:
-                pass
-
-
 VOICE = cfg.server.models.tts_voice
 MODEL = cfg.server.models.llm
 MAX_TOKENS = cfg.server.models.llm_max_tokens
@@ -121,6 +80,14 @@ from server.tools.defs import (SEARCH_MUSIC_TOOL, PLAY_MUSIC_TOOL, PLAY_PLAYLIST
                                MUSIC_CONTROL_TOOL, ADD_MUSIC_TOOL, COLORS, DEVICE_TOOLS)
 CONNECT_LINE = cfg.server.voice.connect_line
 DISCONNECT_LINE = cfg.server.voice.disconnect_line
+
+# Audio + library services. These own no app runtime state, so they are plain
+# collaborators the pipeline calls into (the Aria container takes over building them in
+# the final step). Optional deps degrade inside them: `library.can_download` reflects
+# yt-dlp, `library.tags.available` reflects mutagen.
+stt = Transcriber(oai, STT_MODEL, STT_LANGUAGE)
+speech = Speech(oai, TTS_MODEL, VOICE, DEFAULT_DELIVERY)
+library = MusicLibrary()
 
 
 # The tool list handed to Claude is now tool_registry.schemas() (availability-gated);
@@ -288,75 +255,51 @@ async def _status_loop():
 # Whisper reliably hallucinates one of these canned phrases when fed a near-silent
 # clip (you tapped talk but said nothing). We drop them ONLY when the raw audio was
 # essentially silent, so a genuine short "thanks"/"bye" still gets through.
-_HALLUCINATIONS = {"", "thank you", "thanks", "thank you so much", "thanks for watching",
-                   "thank you for watching", "please subscribe", "bye", "you", "so",
-                   "subtitles by the amaraorg community", "i m sorry"}
+NO_MUSIC = "There's no music on the device yet — drop audio files into the music folder."
+NO_DEVICE = "The device isn't connected right now, so I can't play it."
 
 
-def _transcribe(wav):
-    mono = _scratch("in_mono")
-    try:
-        subprocess.run(["afconvert", "-f", "WAVE", "-d", "LEI16@16000", "-c", "1", wav, mono], check=True)
-        # the board mic runs quiet — normalize the level up so Whisper hears it clearly
-        _wf = wave.open(mono, "rb"); pcm = _wf.readframes(_wf.getnframes()); _wf.close()
-        peak = audioop.max(pcm, 2) or 1
-        rms = audioop.rms(pcm, 2)                 # pre-normalization loudness (real speech ~200+)
-        if 0 < peak < 22000:
-            pcm = audioop.mul(pcm, 2, min(15.0, 22000.0 / peak))
-            _wf = wave.open(mono, "wb"); _wf.setnchannels(1); _wf.setsampwidth(2)
-            _wf.setframerate(16000); _wf.writeframes(pcm); _wf.close()
-        with open(mono, "rb") as f:
-            text = oai.audio.transcriptions.create(model=STT_MODEL, file=f, language=STT_LANGUAGE).text.strip()
-    finally:
-        _discard(mono)
-    if (peak < 700 or rms < 90) and _norm(text) in _HALLUCINATIONS:
-        return ""                            # near-silent clip + canned phrase = hallucination
-    return text
-
-
-# ---------- local music library (server/musiclib.py) ----------
-from server.musiclib import (_display_name, _download_song, _match_track,   # noqa: E402
-                             _music_catalog, _norm, _search_music, _search_tracks,
-                             _track_index)
+def _queue_entries(tracks):
+    """Library Tracks -> the (path, display name) pairs the player queue holds."""
+    return [(str(t.path), t.name) for t in tracks]
 
 
 # ---- music tool handlers (registered into the tool registry near the bottom) ----
 # Each returns a plain string; music is queued and played after the reply, and reports
 # device availability so Claude can tell the user honestly.
 def _tool_search_music(inp):
-    if not _music_catalog():
-        return "There's no music on the device yet — drop audio files into the music folder."
-    hits = _search_music(inp.get("query", ""))
+    if library.is_empty():
+        return NO_MUSIC
+    hits = library.names(inp.get("query", ""))
     if not hits:
-        return "No songs match that. Available on the device: " + ", ".join(_search_music("")) + "."
+        return "No songs match that. Available on the device: " + ", ".join(library.names()) + "."
     return "Found %d song(s): %s." % (len(hits), ", ".join(hits))
 
 
 def _tool_play_music(inp):
     if not _device_available():
-        return "The device isn't connected right now, so I can't play it."
-    path, names = _match_track(inp.get("track", ""))
+        return NO_DEVICE
+    track, names = library.match(inp.get("track", ""))
     if not names:
-        return "There's no music on the device yet — drop audio files into the music folder."
-    if path is None:
+        return NO_MUSIC
+    if track is None:
         return "I couldn't find that song. Available tracks: " + ", ".join(names) + "."
-    display = _display_name(path)
-    _music_enqueue([(str(path), display)])
+    _music_enqueue(_queue_entries([track]))
     if _music_task is not None and not _music_task.done():
-        return f"Added {display} to the queue."
-    return f"Playing {display} now."
+        return "Added %s to the queue." % track.name
+    return "Playing %s now." % track.name
 
 
 def _tool_play_playlist(inp):
     global _music_shuffle
     if not _device_available():
-        return "The device isn't connected right now, so I can't play it."
-    tracks = _search_tracks(inp.get("filter", ""), limit=500)
+        return NO_DEVICE
+    tracks = library.search(inp.get("filter", ""), limit=500)
     if not tracks:
-        return "I couldn't find any songs for that. The library has: " + ", ".join(_search_music("")) + "."
+        return "I couldn't find any songs for that. The library has: " + ", ".join(library.names()) + "."
     shuffle = bool(inp.get("shuffle"))
     _music_shuffle = shuffle
-    _music_enqueue([(str(p), n) for p, n in tracks])
+    _music_enqueue(_queue_entries(tracks))
     return "Queued %d songs%s; starting now." % (len(tracks), " on shuffle" if shuffle else "")
 
 
@@ -370,10 +313,10 @@ def _tool_add_to_library(inp):
     if not q:
         return "Which song should I add? Give me the title and artist."
     try:
-        path = _download_song(q)               # blocking (~10-30s); we're on a worker thread
+        path = library.download(q)             # blocking (~10-30s); we're on a worker thread
     except Exception as e:
         return "I couldn't download that one: %s" % str(e)[:160]
-    nm = _display_name(path)
+    nm = library.display_name(path)
     return "Added %s to the library — say 'play %s' to hear it." % (nm, nm)
 
 
@@ -731,7 +674,7 @@ def _tool_speak_text(inp):
         return "The device is busy playing something — try again in a moment."
     try:
         raw = gemini_tts.synthesize(text, voice=inp.get("voice"), style=inp.get("style"))
-        final = _scratch("speak")
+        final = scratch("speak")
         subprocess.run(["afconvert", "-f", "WAVE", "-d", "LEI16@16000", "-c", "1", raw, final],
                        check=True)
         _queue_speech(final)        # _play_pending_speech plays it, then discards it
@@ -821,7 +764,7 @@ tool_registry.register(Tool("play_music", PLAY_MUSIC_TOOL, _tool_play_music))
 tool_registry.register(Tool("play_playlist", PLAY_PLAYLIST_TOOL, _tool_play_playlist))
 tool_registry.register(Tool("music_control", MUSIC_CONTROL_TOOL, _tool_music_control))
 tool_registry.register(Tool("add_to_library", ADD_MUSIC_TOOL, _tool_add_to_library,
-                            available=lambda: yt_dlp is not None,
+                            available=lambda: library.can_download,
                             offline_msg="Downloading isn't set up on this device — "
                                         "I can only play songs already in the library."))
 tool_registry.register(Tool("set_light", _DEV["set_light"], _tool_set_light))
@@ -837,107 +780,37 @@ tool_registry.register(Tool("cancel_alert", _DEV["cancel_alert"], _tool_cancel_a
 tool_registry.register(Tool("end_call", _DEV["end_call"], _tool_end_call))
 
 
-def _tts_wav(text, instructions=None, slot=""):
-    """Generate speech and return a 16 kHz mono WAV path (no playback). `slot` gives the
-    temp files a unique suffix so a prefetched next sentence never clobbers the one
-    currently playing (used by _speak_streaming)."""
-    raw, final = _scratch("tts%s" % slot), _scratch("speech%s" % slot)
-    instr = "Speak in a %s tone — natural, human and conversational." % (instructions or DEFAULT_DELIVERY)
-    try:
-        with oai.audio.speech.with_streaming_response.create(
-            model=TTS_MODEL, voice=VOICE, input=text,
-            instructions=instr, response_format="wav") as r:
-            r.stream_to_file(raw)
-        subprocess.run(["afconvert", "-f", "WAVE", "-d", "LEI16@16000", "-c", "1", raw, final], check=True)
-    finally:
-        _discard(raw)          # the caller plays `final`, then discards it
-    return final
-
-
-_SENT_SPLIT = re.compile(r"(?<=[.!?…])\s+")
-
-
-def _split_sentences(text):
-    """Split a spoken reply into sentence-ish chunks for streaming TTS. Tiny fragments
-    are merged into the previous chunk so we never generate a choppy one-word clip."""
-    text = (text or "").strip()
-    parts = [p.strip() for p in _SENT_SPLIT.split(text) if p.strip()]
-    chunks = []
-    for p in parts:
-        if chunks and len(chunks[-1]) < 40:      # glue short fragments onto the previous
-            chunks[-1] = (chunks[-1] + " " + p).strip()
-        else:
-            chunks.append(p)
-    return chunks or ([text] if text else [])
-
-
 async def _speak_streaming(text, delivery=None):
     """Speak the first sentence the moment its audio is ready, while the rest of the reply
     is still being generated — so time-to-first-word is ~one short TTS call instead of the
-    whole reply. Uses just two clips (head + remainder): the board pre-buffers ~0.4s per
-    playback, so more splits would put an audible gap before every sentence. Honours
-    _interrupt (barge-in / hang-up) between the two clips. Single _speak if nothing to split."""
-    chunks = _split_sentences(text)
-    if len(chunks) <= 1:
+    whole reply. `speech.plan()` decides the clips (two at most; see its docstring).
+    Honours _interrupt (barge-in / hang-up) between the two clips."""
+    clips = speech.plan(text)
+    if len(clips) <= 1:
         await _speak(text, delivery)
         return
-    head, tail = chunks[0], " ".join(chunks[1:])
+    head, tail = clips
     _t = time.time()
-    tail_task = asyncio.create_task(asyncio.to_thread(_tts_wav, tail, delivery, "_1"))
-    head_wav = await asyncio.to_thread(_tts_wav, head, delivery, "_0")   # generated alongside tail
+    tail_task = asyncio.create_task(asyncio.to_thread(speech.synth, tail, delivery, "_1"))
+    head_wav = await asyncio.to_thread(speech.synth, head, delivery, "_0")  # made alongside tail
     _dbg("[TIMING] tts first-sentence=%.1fs" % (time.time() - _t))
     await set_state("speaking")             # first clip is ready — the device speaks NOW
     try:
         await _play_with_viz(head_wav)       # first words out fast; the rest keeps generating
     finally:
-        _discard(head_wav)
+        discard(head_wav)
     if _interrupt:
         # asyncio.to_thread can't truly abort the in-flight TTS call, so let it finish in
         # the background and discard its clip. Cancelling only detaches the future — the
         # thread still writes the file, which would then leak.
         tail_task.add_done_callback(
-            lambda t: _discard(None if t.cancelled() or t.exception() else t.result()))
+            lambda t: discard(None if t.cancelled() or t.exception() else t.result()))
         return
     tail_wav = await tail_task
     try:
         await _play_with_viz(tail_wav)
     finally:
-        _discard(tail_wav)
-
-
-def _wav_levels(path, fps=30, punch=False):
-    """Real loudness envelope of a WAV as a list of 0..1 values, `fps` per second.
-
-    Used to drive the on-screen visualiser in step with playback. The physical
-    ring reacts on-board from the same samples; this is the browser mirror.
-
-    punch=True → a transient/beat-emphasis envelope for MUSIC: music RMS is nearly
-    constant (heavily compressed), so a plain envelope leaves the orb sitting still.
-    We track a slow loudness floor and spike on the energy *above* it, so the orb
-    pumps on kicks/snares and eases off between them — it dances with the track.
-    """
-    w = wave.open(path, "rb")
-    sw, ch, fr = w.getsampwidth(), w.getnchannels(), w.getframerate()
-    data = w.readframes(w.getnframes())
-    w.close()
-    if ch == 2:
-        data = audioop.tomono(data, sw, 0.5, 0.5)
-    if sw != 2:
-        data = audioop.lin2lin(data, sw, 2)
-    step = max(1, fr // fps) * 2                 # bytes per frame (16-bit mono)
-    levels = [audioop.rms(data[i:i + step], 2) for i in range(0, len(data), step)]
-    if not levels:
-        return [0.0]
-    mx = max(levels) or 1
-    norm = [v / mx for v in levels]
-    if punch:
-        out, base = [], 0.0
-        for v in norm:
-            base += (v - base) * 0.12            # slow-moving loudness floor
-            beat = v - base                      # energy above the floor = a hit
-            out.append(min(1.0, 0.22 * v + 2.4 * max(0.0, beat)))
-        return out
-    return [min(1.0, v ** 0.7) for v in norm]    # speech: punchy low end (unchanged)
+        discard(tail_wav)
 
 
 async def _play_with_viz(wav, fps=30, punch=False):
@@ -945,7 +818,7 @@ async def _play_with_viz(wav, fps=30, punch=False):
     Interruptible: when `_interrupt` goes true we stop the viz and stop feeding
     the board (which then drains its buffer and falls silent) — for hang-up.
     punch=True uses a beat-emphasis envelope (music); default is speech."""
-    levels = await asyncio.to_thread(_wav_levels, wav, fps, punch)
+    levels = await asyncio.to_thread(wav_levels, wav, fps, punch)
     play_task = asyncio.create_task(asyncio.to_thread(boardctl.play_wav, wav, lambda: _interrupt))
     dt = 1.0 / fps
     for lv in levels:
@@ -962,13 +835,13 @@ async def _play_with_viz(wav, fps=30, punch=False):
 
 async def _speak(text, delivery=None):
     _t = time.time()
-    wav = await asyncio.to_thread(_tts_wav, text, delivery)
+    wav = await asyncio.to_thread(speech.synth, text, delivery)
     _dbg("[TIMING] tts+afconvert=%.1fs" % (time.time() - _t)); _t = time.time()
     await set_state("speaking")             # audio is ready — the device speaks NOW
     try:
         await _play_with_viz(wav)
     finally:
-        _discard(wav)
+        discard(wav)
     _dbg("[TIMING] play=%.1fs" % (time.time() - _t))
 
 
@@ -992,7 +865,7 @@ async def _play_pending_speech():
     except Exception as e:
         await emit("error", msg="speak_text: %s" % e)
     finally:
-        _discard(path)
+        discard(path)
         _dispatching = False
         await set_state("idle")
 
@@ -1007,9 +880,9 @@ async def _play_pending_speech():
 def _music_state():
     artist = title = None
     art = False
-    if _music_current and music_meta is not None:
+    if _music_current and library.tags.available:
         try:
-            m = music_meta.read(_music_current[0])
+            m = library.tags.read(_music_current[0])
             artist, title, art = m["artist"], m["title"], m["has_art"]
         except Exception:
             pass
@@ -1018,24 +891,6 @@ def _music_state():
             "queue": [n for _, n in _music_queue],
             "paused": _music_paused, "shuffle": _music_shuffle, "repeat": _music_repeat,
             "pos": _music_offset, "total": _music_total}
-
-
-def _normalize_pcm(pcm):
-    """Even out track-to-track loudness: scale toward a target RMS, but never clip.
-
-    This normalises in BOTH directions — a hot master is turned DOWN toward the target,
-    not passed through — with the gain clamped to 0.7x..4.0x so nothing is crushed or
-    boosted into noise. Cheap peak/RMS pass in C (audioop)."""
-    try:
-        rms = audioop.rms(pcm, 2) or 1
-        peak = audioop.max(pcm, 2) or 1
-        gain = min(6500.0 / rms, 32000.0 / peak)      # hit target loudness, but cap below clipping
-        gain = max(0.7, min(4.0, gain))               # don't wildly boost noise or crush hot tracks
-        if abs(gain - 1.0) > 0.05:
-            return audioop.mul(pcm, 2, gain)
-    except Exception:
-        pass
-    return pcm
 
 
 async def _emit_nowplaying():
@@ -1070,12 +925,6 @@ def _music_pop():
     return _music_queue.pop(i)
 
 
-def _random_other_track(exclude=None):
-    """A random library track other than `exclude` (a path)."""
-    pool = [(str(p), n) for p, n, _ in _track_index() if str(p) != str(exclude)]
-    return random.choice(pool) if pool else None
-
-
 def _replenish(exclude=None):
     """Keep music going when the queue runs dry (repeat on): loop the session/playlist if it
     had more than one track, otherwise pull another library track (radio). No-op if repeat is
@@ -1086,9 +935,9 @@ def _replenish(exclude=None):
     if len(_music_session) > 1:
         _music_queue.extend(_music_session)        # loop the playlist (shuffle handled at pop)
     else:
-        extra = _random_other_track(exclude=exclude)
+        extra = library.random_other(exclude=exclude)
         if extra:
-            _music_queue.append(extra)
+            _music_queue.extend(_queue_entries([extra]))
     return len(_music_queue) > before
 
 
@@ -1202,19 +1051,19 @@ async def _music_player():
             # from `pcm`, so the file only needs to exist for this load. (It used to be one
             # shared path that /api/play_audio also wrote, which could swap a track's audio
             # between the decode and the levels pass.)
-            wav = _scratch("music")
+            wav = scratch("music")
             try:
                 await asyncio.to_thread(subprocess.run,
                     ["afconvert", "-f", "WAVE", "-d", "LEI16@16000", "-c", "1", path, wav],
                     check=True)
                 pcm = await asyncio.to_thread(boardctl._wav_pcm, wav)
-                pcm = await asyncio.to_thread(_normalize_pcm, pcm)   # even out volume between tracks
-                levels = await asyncio.to_thread(_wav_levels, wav, 30, True)
+                pcm = await asyncio.to_thread(normalize_pcm, pcm)   # even out volume between tracks
+                levels = await asyncio.to_thread(wav_levels, wav, 30, True)
             except Exception as e:
                 await emit("error", msg="music: %s" % e)
                 continue
             finally:
-                _discard(wav)
+                discard(wav)
             _music_total = max(1, len(pcm))
             await emit("info", msg="♪ playing %s" % name)
             await _emit_nowplaying()
@@ -1489,7 +1338,7 @@ async def _listen_once():
             await emit("error", msg="gemini ears failed (%s) — using fallback VAD" % e)
 
     # Fallback: on-board energy VAD + OpenAI Whisper.
-    wav = _scratch("rec_vad")
+    wav = scratch("rec_vad")
     try:
         res = await asyncio.to_thread(boardctl.rec_wav_vad, wav, 15, SILENCE_MS, 6000,
                                       on_level, should_stop, not in_call)
@@ -1497,9 +1346,9 @@ async def _listen_once():
         if not res.get("heard"):
             return ""
         await set_state("thinking")
-        text = await asyncio.to_thread(_transcribe, wav)
+        text = await asyncio.to_thread(stt.transcribe, wav)
     finally:
-        _discard(wav)
+        discard(wav)
     return text or ""
 
 
@@ -1598,16 +1447,16 @@ async def _listen_fast():
         except Exception:
             pass
 
-    wav = _scratch("rec_ptt")
+    wav = scratch("rec_ptt")
     try:
         res = await asyncio.to_thread(boardctl.rec_ptt, wav, 15, 1200, on_level, lambda: _stop_listen)
         await emit("level", v=0)
         if res.get("dur", 0) < 0.4:                # essentially nothing captured
             return ""
         await set_state("thinking")
-        return (await asyncio.to_thread(_transcribe, wav)) or ""   # Whisper decides
+        return (await asyncio.to_thread(stt.transcribe, wav)) or ""   # Whisper decides
     finally:
-        _discard(wav)
+        discard(wav)
 
 
 async def _button_converse():
@@ -1783,14 +1632,14 @@ async def api_music_state():
 
 @app.get("/api/music/library")
 async def api_music_library():
-    return {"tracks": _search_music("", 500)}
+    return {"tracks": library.names("", 500)}
 
 
 @app.get("/api/music/artwork")
 async def api_music_artwork():
     """Embedded cover art of the currently-playing track (or 404 for the UI placeholder)."""
-    if _music_current and music_meta is not None:
-        data, mime = await asyncio.to_thread(music_meta.artwork, _music_current[0])
+    if _music_current and library.tags.available:
+        data, mime = await asyncio.to_thread(library.tags.artwork, _music_current[0])
         if data:
             return Response(content=data, media_type=mime, headers={"Cache-Control": "no-store"})
     return Response(status_code=404)
@@ -1798,13 +1647,13 @@ async def api_music_artwork():
 
 @app.post("/api/music/download")            # must precede the {action} catch-all below
 async def api_music_download(query: str = Body(..., embed=True)):
-    if yt_dlp is None:
+    if not library.can_download:
         return JSONResponse({"ok": False, "error": "yt-dlp not installed"}, status_code=400)
     try:
-        path = await asyncio.to_thread(_download_song, query)
+        path = await asyncio.to_thread(library.download, query)
     except Exception as e:
         return JSONResponse({"ok": False, "error": str(e)[:200]}, status_code=500)
-    return {"ok": True, "name": _display_name(path)}
+    return {"ok": True, "name": library.display_name(path)}
 
 
 def _ensure_connected():
@@ -1842,21 +1691,21 @@ def _play_now(items, shuffle=None):
 @app.post("/api/music/play")                # play one track by name, directly (no Claude)
 async def api_music_play(track: str = Body(..., embed=True)):
     _ensure_connected()
-    path, names = _match_track(track)
-    if path is None:
+    found, names = library.match(track)
+    if found is None:
         return JSONResponse({"ok": False, "error": "not found", "tracks": names}, status_code=404)
-    _play_now([(str(path), _display_name(path))])
+    _play_now(_queue_entries([found]))
     await _emit_nowplaying()
-    return {"ok": True, "name": _display_name(path)}
+    return {"ok": True, "name": found.name}
 
 
 @app.post("/api/music/play_all")            # play/shuffle the whole library, directly (no Claude)
 async def api_music_play_all(shuffle: bool = Body(False, embed=True)):
     _ensure_connected()
-    tracks = _search_tracks("", 500)
+    tracks = library.search("", 500)
     if not tracks:
         return JSONResponse({"ok": False, "error": "library empty"}, status_code=404)
-    _play_now([(str(p), n) for p, n in tracks], shuffle=shuffle)
+    _play_now(_queue_entries(tracks), shuffle=shuffle)
     await _emit_nowplaying()
     return {"ok": True, "count": len(tracks), "shuffle": shuffle}
 
@@ -1951,7 +1800,7 @@ async def api_disconnect():
     return {"ok": True, "connected": False}
 
 
-def _safe_ext(ext, default="bin"):
+def safe_ext(ext, default="bin"):
     """Sanitise the caller-supplied source extension before it lands in a filename.
     It used to be concatenated straight into a path, so `?ext=../../evil` wrote outside
     the scratch directory. Only a short alphanumeric suffix is meaningful to afconvert."""
@@ -1964,7 +1813,7 @@ async def api_play_audio(request: Request):
     """Play an uploaded audio file (mp3/m4a/wav/…) through the board with live
     visualisation. Body is the raw file bytes; ?ext= sets the source extension."""
     global _interrupt, _dispatching
-    ext = _safe_ext(request.query_params.get("ext"))
+    ext = safe_ext(request.query_params.get("ext"))
     name = request.query_params.get("name", "audio")
     raw = await request.body()
     if not raw:
@@ -1975,7 +1824,7 @@ async def api_play_audio(request: Request):
         return JSONResponse({"ok": False, "busy": True,
                              "error": "device is already playing — stop it first"},
                             status_code=503)
-    src, final = _scratch("upload", ext), _scratch("upload_pcm")
+    src, final = scratch("upload", ext), scratch("upload_pcm")
     with open(src, "wb") as f:
         f.write(raw)
     _interrupt = False
@@ -1992,7 +1841,7 @@ async def api_play_audio(request: Request):
     except Exception as e:
         await emit("error", msg="audio: %s" % e)
     finally:
-        _discard(src, final)
+        discard(src, final)
         _dispatching = False
     await set_state("idle")
     return {"ok": True}

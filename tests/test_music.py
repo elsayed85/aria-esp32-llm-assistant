@@ -166,10 +166,10 @@ class Replenish(MusicStateBase):
 
     def test_single_track_session_pulls_a_different_library_track(self):
         """Radio mode: one song queued -> roll into another, never the same one."""
-        idx = dashboard._track_index()
+        idx = dashboard.library.tracks()
         if len(idx) < 2:
             self.skipTest("needs >=2 tracks in the local library")
-        first = str(idx[0][0])
+        first = str(idx[0].path)
         dashboard._music_session = [(first, "First")]
         self.assertTrue(dashboard._replenish(exclude=first))
         self.assertEqual(len(dashboard._music_queue), 1)

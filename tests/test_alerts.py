@@ -44,6 +44,36 @@ class AlertsBase(unittest.IsolatedAsyncioTestCase):
         return sorted(a["label"] for a in dashboard._alerts.values())
 
 
+class ClockParsing(unittest.TestCase):
+    """`_clock_delay` turns a spoken clock time into seconds from now. No loop needed."""
+
+    def test_rejects_junk(self):
+        self.assertIsNone(dashboard._clock_delay(""))
+        self.assertIsNone(dashboard._clock_delay(None))
+        self.assertIsNone(dashboard._clock_delay("junk"))
+        self.assertIsNone(dashboard._clock_delay("half past nine"))
+
+    def test_rejects_impossible_times(self):
+        self.assertIsNone(dashboard._clock_delay("25:00"))
+        self.assertIsNone(dashboard._clock_delay("12:75"))
+
+    def test_always_returns_the_next_occurrence(self):
+        d = dashboard._clock_delay("14:30")
+        self.assertIsInstance(d, (int, float))
+        self.assertTrue(0 < d <= 24 * 3600)
+
+    def test_accepts_the_formats_people_say(self):
+        for spoken in ("7:30", "07:30", "9am", "9 am", "6:45 pm", "18.00", "7h30"):
+            self.assertIsNotNone(dashboard._clock_delay(spoken), spoken)
+
+    def test_am_pm_are_distinguished(self):
+        self.assertNotEqual(dashboard._clock_delay("9am"), dashboard._clock_delay("9pm"))
+
+    def test_midnight_and_noon_edge_cases(self):
+        self.assertIsNotNone(dashboard._clock_delay("12am"))     # -> 00:00
+        self.assertIsNotNone(dashboard._clock_delay("12pm"))     # -> 12:00
+
+
 class Timers(AlertsBase):
 
     async def test_minutes_and_seconds_combine(self):

@@ -12,6 +12,7 @@ from starlette.testclient import TestClient
 
 from server import app as dashboard
 from server import state
+from server.audio import scratch
 
 from tests.support import IsolatedApp   # absolute: `unittest discover` loads these top-level
 
@@ -235,22 +236,22 @@ class ScratchFiles(unittest.TestCase):
     """Temp-audio hygiene: unique names, confined to the private scratch dir."""
 
     def test_names_are_unique(self):
-        self.assertNotEqual(dashboard._scratch("rec"), dashboard._scratch("rec"))
+        self.assertNotEqual(scratch.scratch("rec"), scratch.scratch("rec"))
 
     def test_paths_live_in_the_scratch_dir(self):
-        p = Path(dashboard._scratch("rec"))
-        self.assertEqual(p.parent, dashboard.SCRATCH_DIR)
+        p = Path(scratch.scratch("rec"))
+        self.assertEqual(p.parent, scratch.SCRATCH_DIR)
         self.assertTrue(p.name.endswith(".wav"))
 
     def test_custom_extension(self):
-        self.assertTrue(dashboard._scratch("upload", "mp3").endswith(".mp3"))
+        self.assertTrue(scratch.scratch("upload", "mp3").endswith(".mp3"))
 
     def test_discard_removes_files_and_tolerates_missing_ones(self):
-        p = dashboard._scratch("probe")
+        p = scratch.scratch("probe")
         Path(p).write_bytes(b"x")
-        dashboard._discard(p)
+        scratch.discard(p)
         self.assertFalse(Path(p).exists())
-        dashboard._discard(p, None)          # already gone / None must not raise
+        scratch.discard(p, None)          # already gone / None must not raise
 
 
 class ExtensionSanitising(unittest.TestCase):
@@ -258,20 +259,20 @@ class ExtensionSanitising(unittest.TestCase):
 
     def test_ordinary_extensions_pass_through(self):
         for ext in ("mp3", "m4a", "wav", "aac", "caf"):
-            self.assertEqual(dashboard._safe_ext(ext), ext)
+            self.assertEqual(scratch.safe_ext(ext), ext)
 
     def test_case_and_dot_are_normalised(self):
-        self.assertEqual(dashboard._safe_ext(".WAV"), "wav")
-        self.assertEqual(dashboard._safe_ext("  M4A "), "m4a")
+        self.assertEqual(scratch.safe_ext(".WAV"), "wav")
+        self.assertEqual(scratch.safe_ext("  M4A "), "m4a")
 
     def test_traversal_attempts_fall_back_to_the_default(self):
         for bad in ("../../etc/passwd", "../evil", "a/b", "wav/../..",
                     "", None, "toolongextension", "wav;rm -rf /", "..", "%2e%2e"):
-            self.assertEqual(dashboard._safe_ext(bad), "bin", repr(bad))
+            self.assertEqual(scratch.safe_ext(bad), "bin", repr(bad))
 
     def test_a_traversal_ext_cannot_escape_the_scratch_dir(self):
-        p = Path(dashboard._scratch("upload", dashboard._safe_ext("../../../../tmp/pwned")))
-        self.assertEqual(p.resolve().parent, dashboard.SCRATCH_DIR.resolve())
+        p = Path(scratch.scratch("upload", scratch.safe_ext("../../../../tmp/pwned")))
+        self.assertEqual(p.resolve().parent, scratch.SCRATCH_DIR.resolve())
 
 
 class Memory(ApiBase):

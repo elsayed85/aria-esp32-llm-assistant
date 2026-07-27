@@ -5,6 +5,7 @@ class, and pins the exact user-facing strings the LLM reads back as tool results
 """
 import unittest
 
+from server import agent_tools
 from server import app as dashboard
 from server import tools as registry
 from server.tools import Tool
@@ -98,6 +99,28 @@ class RegistryContents(unittest.TestCase):
     def test_schemas_are_json_serialisable(self):
         import json
         json.dumps(registry.schemas())
+
+
+class KeylessInfoTools(unittest.TestCase):
+    """agent_tools' home identity + the one handler that works fully offline."""
+
+    def test_home_shape(self):
+        for k in ("label", "lat", "lon", "tz"):
+            self.assertIn(k, agent_tools.HOME)
+
+    def test_home_comes_from_config(self):
+        self.assertEqual(agent_tools.HOME["label"], dashboard.cfg.server.home.label)
+
+    def test_get_time_offline_home(self):
+        out = agent_tools.get_time()          # None -> HOME tz, resolved via zoneinfo
+        self.assertIsInstance(out, str)
+        self.assertIn(agent_tools.HOME["label"], out)
+
+    def test_every_schema_is_well_formed(self):
+        for schema in agent_tools.TOOLS:
+            self.assertIn("name", schema)
+            self.assertIn("description", schema)
+            self.assertIn("input_schema", schema)
 
 
 class _NoBoard(unittest.TestCase):

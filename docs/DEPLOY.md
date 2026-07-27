@@ -14,8 +14,8 @@ plan of record for getting there.
 The "same network + laptop on" requirement isn't arbitrary — it falls out of **one
 design choice: the server dials the board.**
 
-- `boardctl.py` opens a TCP connection **to** the board's IP (`192.168.178.117:8888`
-  from `board.conf`); the board just `listen()`s on `:8888` (`voice_server.py:527-532`).
+- `server/boardctl.py` opens a TCP connection **to** the board's IP (`192.168.178.117:8888`
+  from `config/device.yaml`); the board just `listen()`s on `:8888` (`firmware/voice_server.py`).
 - **Server → board** means the server must reach the board's LAN IP → **same LAN required.**
 - The board is **2.4 GHz-only MicroPython** and can't run a VPN/Tailscale, so you can't
   tunnel *to* it either.
@@ -36,10 +36,10 @@ The three tiers below are one of those two. Tier 3 (B) is the end state.
 Both the board and the Mac join your iPhone Personal Hotspot. Phone gives internet
 (APIs work) and they share one small LAN (server reaches board). **You still carry the
 laptop, but you're mobile.** Blocked today by:
-- Firmware joins a **single hard-coded SSID** (`voice_server.py:515-517`) → needs a
+- Firmware joins a **single hard-coded SSID** (`firmware/wifi_config.py`) → needs a
   **list of known networks** it tries in order (home FRITZ *or* iPhone hotspot).
-- The board IP **changes** on the hotspot (Apple uses `172.20.10.x`), so `board.conf`'s
-  fixed IP is wrong → give the board an **mDNS name** (`aria.local`) and point
+- The board IP **changes** on the hotspot (Apple uses `172.20.10.x`), so the fixed
+  `board_ip` in `config/device.yaml` is wrong → give the board an **mDNS name** (`aria.local`) and point
   `boardctl` at that (`boardctl.set_target()` already exists; a 14-host subnet scan is a
   trivial fallback).
 - On the phone: **"Maximize Compatibility" ON** so the hotspot broadcasts 2.4 GHz.
@@ -64,7 +64,7 @@ reconnect / heartbeat / watchdog hardening on both ends.**
 
 ```
 [ ESP32-S3 ]  --outbound WSS (dials out)-->  [ Cloudflare edge ]  --tunnel-->  [ Pi at home: brain ]  --API-->  Claude/OpenAI
- any café/hotspot WiFi                         TLS + auth                        dashboard.py, always-on         (the latency floor)
+ any café/hotspot WiFi                         TLS + auth                        python -m server, always-on     (the latency floor)
  no laptop, no same-LAN                                                          systemd Restart=always
 ```
 
@@ -83,10 +83,11 @@ reconnect / heartbeat / watchdog hardening on both ends.**
   - *Alternative:* a small cloud VM (~$5/mo) if home internet is flaky or you don't want
     a box at home — **same architecture, just move the brain there.** Nothing else changes.
 - **Reliability hardening (what makes it "work great," not just "work").**
-  - **Board:** reconnect-forever with backoff (today it **dies** after 25 s if WiFi
-    isn't up — `voice_server.py:521-522`, a real bug); WS ping/heartbeat to catch dead
-    sockets fast; a **hardware watchdog (WDT)** so a wedged board auto-reboots; multi-net
-    WiFi list.
+  - **Board:** reconnect-forever with backoff (**landed** in the firmware refactor — it
+    previously died after ~25 s if WiFi wasn't up, `firmware/voice_server.py`) and a
+    **hardware watchdog (WDT)** so a wedged board auto-reboots (both tunable in
+    `config/device.yaml` under `wifi:`); still to add: WS ping/heartbeat to catch dead
+    sockets fast, and a multi-net WiFi list.
   - **Server:** `systemd Restart=always` + `After=network-online.target` (survives
     crashes/reboots unattended); auto re-register the device on reconnect; a
     last-will/disconnect signal so the dashboard shows "device offline" honestly.
@@ -122,7 +123,7 @@ MicroPython; skip it.)
 
 | Phase | Work | Effort | Cost |
 |---|---|---|---|
-| **0. Reliability now** | Multi-network WiFi + reconnect-forever + WDT + mDNS (`aria.local`). Self-heals today's LAN setup and adds iPhone-hotspot mobility. Reused by everything. | ~½ day | $0 |
+| **0. Reliability now** | Multi-network WiFi + reconnect-forever + WDT + mDNS (`aria.local`). **Reconnect-forever + WDT already landed** in the firmware refactor (tunables in `config/device.yaml`); multi-net + mDNS remain. Self-heals today's LAN setup and adds iPhone-hotspot mobility. Reused by everything. | ~½ day | $0 |
 | **1. WS transport spike** | Prove board↔brain over one WSS through a Cloudflare Tunnel (echo `REC`→`PLAY`). De-risks the hard part. | ~1 day | $0 (domain or free CF hostname) |
 | **2. Port the protocol** | Move `REC/PLAY/STATE/BTNGET` + streamed audio onto the persistent WS; refactor `boardctl` from "dial board" → "write to registered device." | ~1-2 days | $0 |
 | **3. Deploy the brain** | Pi imaged, repo + `.env`, `systemd` service, tunnel as a service. Laptop retired. | ~½ day | Pi ~$15-60 + SD |
@@ -141,7 +142,7 @@ later phase reuses it.
   firmware-over-WiFi path (see [FIRMWARE.md](FIRMWARE.md)).
 - **Board WiFi is 2.4 GHz only.** iPhone hotspot → "Maximize Compatibility" ON.
 - **`audioop` is removed in Python 3.13** — the Pi/VM must run Python 3.11/3.12 (or vendor
-  `audioop-lts`). `boardctl.py` uses it.
+  `audioop-lts`). `server/boardctl.py` uses it.
 - **Board is single-connection / half-duplex** — keep access sequential; the persistent-WS
   model must respect this (one command in flight).
 - **Weak WiFi** (board RSSI ~−75/−80 today) → the reconnect/backoff + WDT matter; better AP

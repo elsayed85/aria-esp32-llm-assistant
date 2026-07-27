@@ -1,17 +1,25 @@
-# Server — `dashboard.py` (the brain)
+# Server — `server/` (the brain)
 
-A FastAPI app on **`127.0.0.1:8000`**. It's the brain: speech-to-text → LLM (+ tools) →
+The **`server/`** Python package: a FastAPI app on **`127.0.0.1:8000`** (`server/app.py`,
+launched via `server/__main__.py`). It's the brain: speech-to-text → LLM (+ tools) →
 text-to-speech, plus the button loop and telemetry. The browser dashboard is **optional**
 (handy for monitoring); the device works from the buttons alone.
 
-Run it: `./.venv/bin/python -u dashboard.py` (see [RUNBOOK.md](RUNBOOK.md) for background/restart).
+Run it: `./.venv/bin/python -u -m server` (or `make dash`; see [RUNBOOK.md](RUNBOOK.md) for
+background/restart).
+
+**Config, not code.** Non-secret tunables are file-driven: `config/server.yaml` (models, the
+single `home` identity, timing knobs, voice lines) and `config/device.yaml` (board ip/port +
+audio `fs`/`hold_ms` + firmware wifi/backoff/watchdog); the system prompt is
+`prompts/system.txt`; the state contract (colours/reverts/watchdog) is `server/state.py`.
+Secrets stay in `.env` (API keys). Edit and **restart** the server to apply.
 
 ## A turn, end to end
 ```
 K2 press → (board latches) → server BTNGET poll → _button_converse
   → _listen_fast:  board 'go' beep → REC from t0 → capture until silence/stop
                    → downmix mono → NORMALIZE (mic is quiet) → Whisper (language=en)
-  → _respond → _claude:  Claude Haiku + tools loop (ring = amber 'thinking', red 'tool')
+  → _respond → _claude:  Claude Haiku + tools loop (ring = amber 'thinking', orange 'tool')
   → _speak:  OpenAI gpt-4o-mini-tts → stream to board (ring = violet reactive)
   → ring back to idle
 ```
@@ -19,7 +27,7 @@ K2 press → (board latches) → server BTNGET poll → _button_converse
 ## Models / providers (all via `.env` keys)
 - **LLM = Claude `claude-haiku-4-5-20251001`** — the *fastest* model we measured (Haiku 1.0 s <
   gpt-4.1-mini 1.1 s < gpt-4o-mini 1.2 s < Opus 2.8 s). Both Anthropic and OpenAI keys work; Haiku is
-  the current pick purely on speed. (`MODEL` constant near the top of `dashboard.py`.)
+  the current pick purely on speed. (Set via the `models.llm` key in `config/server.yaml`.)
 - **STT = OpenAI `whisper-1`**, `language="en"`, on **normalized** audio. (Tested: whisper-1 beat
   gpt-4o-transcribe on this far-field mic. The mic being *quiet* was the real problem — hence
   normalization, done in `_transcribe`.)
@@ -31,8 +39,8 @@ K2 press → (board latches) → server BTNGET poll → _button_converse
 - **Fast-fail on a bad uplink:** the Anthropic/OpenAI clients use explicit `timeout` + `max_retries=1`,
   and `_claude` catches `anthropic.APIError` to speak "I can't reach the network right now" instead of
   hanging ~60 s on SDK retries (that dead turn is not saved to memory).
-- **Also available:** Gemini Live "ears" (`gemini_ears.py`, used for the orb/call mode; accurate but
-  slower session setup — we use Whisper for buttons) and Gemini multilingual TTS (`speak_text`).
+- **Also available:** Gemini Live "ears" (`server/gemini_ears.py`, used for the orb/call mode; accurate
+  but slower session setup — we use Whisper for buttons) and Gemini multilingual TTS (`speak_text`).
   ⚠️ **`speak_text` (Gemini TTS) is slow (~20-26 s)** — reserve it for genuinely non-English phrases.
 
 ## Tools (LLM function-calling)
@@ -44,16 +52,25 @@ K2 press → (board latches) → server BTNGET poll → _button_converse
 | `set_volume` / `chime` | Speaker volume / beep |
 | `set_timer` / `set_alarm` / `set_reminder` / `list_alerts` / `cancel_alert` | Scheduler (persisted to `alerts.json`; re-armed on restart) |
 | `speak_text` | Multilingual voice via Gemini TTS (slow — non-English only) |
-| `play_music` | Plays `assets/hip_hop.mp3` |
+| `play_music` / `search_music_library` / `play_playlist` / `music_control` / `add_to_library` | Local music library (`server/musiclib.py`): search it, play a song or a shuffled playlist, next/pause/resume/stop, and download new songs (yt-dlp; the last is availability-gated when yt-dlp is missing) |
+| `end_call` | Hang up the current hands-free call |
 | `web_search` | Anthropic native web search (has `allowed_callers:["direct"]` so Haiku can use it) |
 
-Add a tool: append its schema to the tool list and add a branch in `_run_tool` /
-`agent_tools.run_tool` / `_run_device_tool`. **Restart the server** after any change.
+Add a tool via the **registry** (`server/tools/`): construct a `Tool(name, schema, handler)`
+and `register()` it. Keyless info/web tools live in `server/tools/{info,web}.py` and self-register
+on import; device/music/scheduler/speech tools register from `server/app.py` (their handlers need
+the board + event loop). Schemas live in `server/tools/defs.py`. Claude gets the availability-gated
+list from `tools.schemas()`, and `tools.dispatch(name, inp)` routes each call. **Restart the server**
+after any change.
 
 ## Ring/feedback the server drives
-- Forwards logical state to the board (`set_state` → `STATE …`) for `idle/thinking/connecting/
-  ready/success/error/disconnecting` (listening/speaking are board-driven reactive gradients).
-- **Red-on-tool-call**: `_ring_working` sets `STATE tool` while a tool runs, back to `thinking` after.
+The state machine is one contract (`server/state.py`) shared by server, browser, and firmware
+(see below); the server drives it and forwards board-visible states to the device ring.
+- Forwards logical state to the board (`set_state` / `set_state_threadsafe` → `STATE …`) for
+  `idle/thinking/tool/connecting/ready/success/error/disconnecting` (listening/speaking/music are
+  board-driven reactive gradients, so the server never forwards them).
+- **Orange-on-tool-call**: the `_claude` loop sets `STATE tool` (orange) while a tool runs, back to
+  `thinking` (amber) after.
 - **Sound + colour feedback:** "go" beep on listen, reactive waves, and a low tone + red blink when
   it didn't catch you.
 
@@ -78,7 +95,8 @@ otherwise the idle-gated poll loop wedged and no further presses (incl. talk) we
 ## Useful HTTP endpoints
 | Method · path | Use |
 |---|---|
-| `GET /` | dashboard UI |
+| `GET /` | dashboard UI (`web/index.html`, with the state contract injected as `window.__STATES__`) |
+| `GET /api/states` | the state contract as JSON (same data the browser gets) |
 | `WS /ws` | live events (state, level, you, reply, info, error, mood) |
 | `POST /api/ask` `{text}` | one text turn (LLM + speak) — handy for testing without the mic |
 | `POST /api/converse` | one voice turn (listen + respond) |
@@ -88,9 +106,13 @@ otherwise the idle-gated poll loop wedged and no further presses (incl. talk) we
 | `POST /api/call/start` · `/api/call/end` | hands-free continuous call mode (Gemini ears) |
 
 ## Key internals (where to look)
-- `MODEL`, `SYSTEM`, tool defs — top of `dashboard.py`
-- `_claude` — LLM + tool loop (`[CLAUDE]`/`[TIMING]` traces are gated behind `ARIA_DEBUG=1`, off by default)
-- `_listen_fast` / `_transcribe` — press-to-talk capture + normalize + Whisper
-- `boardctl.py` — serialized TCP client to the board (`_LOCK`; `rec_ptt`, `play_wav`, `cmd`, …)
-- `wifi_config.py` — board WiFi SSID/PASSWORD (deployed to the board)
+- Models / `home` identity / timing — `config/server.yaml`; system prompt — `prompts/system.txt`;
+  tool schemas — `server/tools/defs.py` (loaded by `server/config.py`)
+- `_claude` (in `server/app.py`) — LLM + tool loop (`[CLAUDE]`/`[TIMING]` traces are gated behind
+  `ARIA_DEBUG=1` / `config/server.yaml` `debug`, off by default)
+- `_listen_fast` / `_transcribe` (in `server/app.py`) — press-to-talk capture + normalize + Whisper
+- `server/state.py` — the UI state contract (server + browser + generated firmware fragment)
+- `server/boardctl.py` — serialized TCP client to the board (`_LOCK`; `rec_ptt`, `play_wav`, `cmd`, …);
+  reads the board target from `config/device.yaml`
+- `firmware/wifi_config.py` — board WiFi SSID/PASSWORD (deployed to the board)
 - `.env` — `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GOOGLE_API_KEY`

@@ -13,7 +13,7 @@ board over WiFi.
 ```
    YOU speak ──► [board mics: ES7210] ──WiFi──► Mac
                                                  │  OpenAI Whisper  (speech → text)
-                                                 │  Claude Opus 4.8 (text → reply)
+                                                 │  Claude          (text → reply)  [model in config/server.yaml]
                                                  │  OpenAI TTS      (reply → audio)
    YOU hear  ◄── [board speaker: ES8311] ◄─WiFi─┘
 ```
@@ -26,57 +26,84 @@ audio — speech-to-text and text-to-speech are separate services.)
 ## Quick start
 
 The board runs its server **autonomously** (`main.py` boots into it on power-up —
-just needs USB power). The Mac scripts read API keys from `.env`.
+just needs USB power). The Mac-side server (`server/`) reads API keys from `.env`.
 
 ### Dashboard (recommended) — control everything from your browser
 ```bash
-.venv/bin/python dashboard.py       # serves http://127.0.0.1:8000 (localhost only)
+./.venv/bin/python -m server        # serves http://127.0.0.1:8000 (localhost only)
+# or just: make dash                # (runs the server and opens the browser)
 ```
 Open **http://127.0.0.1:8000**. You get: a **Talk** button (record → Claude →
 speak), type-to-ask / type-to-speak, device telemetry (WiFi/RAM/uptime, I2C scan,
 RTC), LED colour + tone + volume + mic-gain controls, a live **conversation**
-panel, and a real-time **event log** of every step. The RGB ring also shows state
-(green=listening, amber=thinking, purple=speaking, blue=idle).
+panel, and a real-time **event log** of every step. The RGB ring shows state from the
+one contract (`server/state.py`): rainbow=idle, green=listening, amber=thinking,
+orange=tools, violet=speaking.
 
-### Command line
+### Command line (legacy)
+The old one-shot CLI scripts (`converse.sh`, `ask.sh`, `say.sh`, `record_test.sh`, …)
+are archived under **`legacy/`** — the dashboard replaced them. Run them from there if
+you still want the shell workflow:
 ```bash
-bash converse.sh          # one hands-free turn: run it, then talk (remembers context)
-bash converse.sh --reset  # forget the conversation
-bash ask.sh "tell me a fun fact"   # type a question → board speaks Claude's answer
-bash say.sh "hello there"          # make the board speak any text
-bash record_test.sh               # record 4s from the mics and play it back
+bash legacy/converse.sh          # one hands-free turn: run it, then talk (remembers context)
+bash legacy/converse.sh --reset  # forget the conversation
+bash legacy/ask.sh "tell me a fun fact"   # type a question → board speaks Claude's answer
+bash legacy/say.sh "hello there"          # make the board speak any text
+bash legacy/record_test.sh               # record 4s from the mics and play it back
 ```
 
 **If the board was power-cycled** it rejoins WiFi and serves automatically. If its
-DHCP IP changed, update `board.conf` (set a static lease on the router to avoid
-this). To restart the server manually or update its code:
+DHCP IP changed, update `config/device.yaml` (`board_ip`) — set a static lease on the
+router to avoid this. To update the firmware, prefer the Makefile target (it
+regenerates the state fragment, copies `main.py` + `states_gen.py`, and resets):
 ```bash
-.venv/bin/mpremote connect /dev/cu.usbmodem1101 fs cp voice_server.py :main.py
-.venv/bin/mpremote connect /dev/cu.usbmodem1101 reset
+make deploy            # deploy firmware/voice_server.py (+ states_gen.py) and reset
+make rollback          # undo a bad deploy
 ```
 
 ---
 
-## Files (active project)
+## Project structure
 
-| File | Runs on | What it does |
-|------|---------|--------------|
-| `voice_server.py` | **board** | The board server (also deployed as `main.py` so it auto-runs on boot). TCP on `:8888`: `PLAY`/`REC` (audio) + `LED`/`TONE`/`VOL`/`GAIN`/`STATUS`/`SCAN`/`RTC` (control/telemetry). Inits both codecs; MCLK runs continuously. |
-| `wifi_config.py` | **board** | WiFi SSID + password (copied to the board). *(Named this, not `secrets.py`, to avoid shadowing Python's stdlib `secrets`.)* |
-| `dashboard.py` / `dashboard.html` | Mac | **Web dashboard** (FastAPI + WebSocket) — the main UI at http://127.0.0.1:8000. Runs the pipeline and streams a live event for every step. |
-| `boardctl.py` | Mac | Serialized TCP access to the board (used by the dashboard). |
-| `converse.py` / `converse.sh` | Mac | Full loop: record → transcribe → Claude (with memory) → speak. |
-| `ask.sh` | Mac | Type a question → Claude → board speaks it. |
-| `say.sh` | Mac | Speak arbitrary text on the board (OpenAI TTS → stream). |
-| `record_test.sh` | Mac | Record from mics + play back (mic sanity check). |
-| `assistant.py` | Mac | Calls Claude (`claude-opus-4-8`), short spoken-style replies. |
-| `transcribe.py` | Mac | Speech-to-text via OpenAI (`whisper-1`). |
-| `tts.py` | Mac | Text-to-speech via OpenAI (`gpt-4o-mini-tts`, voice "nova"). |
-| `stream_audio.py` | Mac | WiFi client: `play <wav>` or `rec <secs> <out>` to the board. |
-| `board.conf` | Mac | `BOARD_IP` / `BOARD_PORT` (the board's WiFi address). |
-| `.env` | Mac | `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GOOGLE_API_KEY`. |
-| `.venv/` | Mac | Python env: `esptool`, `mpremote`, `anthropic`, `openai`. |
-| `refs/` | — | Reference material — see `refs/docs/NOTES.md`. |
+The **Mac runs `server/`** (the brain); the **board runs `firmware/`**; the browser
+loads the single dashboard UI from `web/`. Non-secret tunables live in `config/*.yaml`,
+the system prompt in `prompts/system.txt`, and secrets stay in `.env` (API keys) +
+`firmware/wifi_config.py` (WiFi).
+
+```
+iot/
+├── server/                 # the brain (Python package) — run: python -m server
+│   ├── __main__.py         #   entrypoint (uvicorn, 127.0.0.1:8000)
+│   ├── app.py              #   FastAPI app: routes, WebSocket, pipeline, music, call loop, buttons, alerts
+│   ├── config.py           #   loads config/*.yaml + .env
+│   ├── paths.py            #   repo-root anchor (ROOT)
+│   ├── state.py            #   THE UI state contract (single source of truth)
+│   ├── musiclib.py         #   local music library (scan/search/download)
+│   ├── boardctl.py         #   serialized TCP client to the board
+│   ├── agent_tools.py      #   keyless tools (weather/time/holidays/trains)
+│   ├── gemini_tts.py       #   Gemini multilingual TTS (speak_text)
+│   ├── gemini_ears.py      #   Gemini Live STT (call-mode "ears")
+│   ├── music_meta.py       #   ID3/MP4 tag + cover-art reader
+│   └── tools/              #   tool registry (base.py, info.py, web.py, defs.py)
+├── firmware/               # MicroPython for the ESP32 board
+│   ├── voice_server.py     #   deployed as :main.py (TCP :8888; audio + control/telemetry)
+│   ├── states_gen.py       #   GENERATED from server/state.py (make check-states)
+│   └── wifi_config.py      #   board WiFi creds (gitignored) + wifi_config.example.py
+├── web/                    # the ONE dashboard UI (no build step)
+│   ├── index.html
+│   └── assets/{styles.css, app.js}
+├── config/                 # server.yaml (models, home, timing) + device.yaml (board ip/port, fs, hold_ms, wifi)
+├── prompts/system.txt      # the LLM system prompt
+├── scripts/gen_states.py   # regenerates firmware/states_gen.py from the contract
+├── tests/                  # `make test` smoke tests (stdlib unittest)
+├── legacy/                 # archived old CLI (converse/ask/say/tts/… + board.conf)
+├── docs/  music/  refs/  Makefile  README.md  MASTERPLAN.md  .env(.example)
+```
+
+Handy `make` targets: `make dash` (run the server + open the browser), `make deploy` /
+`make rollback` (firmware), `make check-states` (regenerate the firmware state fragment),
+`make test` (smoke-test safety net). `.venv/` holds the Python env (`esptool`, `mpremote`,
+`anthropic`, `openai`, `fastapi`, …); `refs/` is reference material — see `refs/docs/NOTES.md`.
 
 ---
 
@@ -126,7 +153,7 @@ Chip: ESP32-S3R8, 8MB octal PSRAM, 16MB flash. Native USB-Serial/JTAG (no button
 - **Camera → vision:** the board has a camera header; add a camera and Claude can *see* ("what am I looking at?").
 
 **Make it untethered / standalone**
-- Set `voice_server.py` as the board's `main.py` so it auto-starts on boot (runs on USB power or a battery, no Mac needed to launch it).
+- Set `firmware/voice_server.py` as the board's `main.py` so it auto-starts on boot (runs on USB power or a battery, no Mac needed to launch it).
 - Fully standalone (no Mac): have the board call the APIs over WiFi directly, or move to **ESP-IDF** (Waveshare's own audio demos use it; best-supported path for on-device audio).
 
 See `refs/docs/NOTES.md` for the deep technical reference (register sequences,

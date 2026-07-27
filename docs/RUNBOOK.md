@@ -6,9 +6,10 @@
 2. **Brain (server)** on the Mac:
    ```bash
    cd /Users/you/iot
-   nohup ./.venv/bin/python -u dashboard.py > /tmp/aria_dashboard.log 2>&1 &
+   nohup ./.venv/bin/python -u -m server > /tmp/aria_dashboard.log 2>&1 &
    ```
-   (Use `-u` so logs flush live.) Optional UI: `http://127.0.0.1:8000`.
+   (Use `-u` so logs flush live.) Foreground alternative: `make dash` (runs it and opens the UI).
+   Optional UI: `http://127.0.0.1:8000`.
 3. **Use it**:
    - **One question** — tap **K2**, wait for the **beep**, talk.
    - **Call mode** — **hold K2 ~0.7 s** (ring turns cyan): now it's hands-free, just talk and it replies
@@ -17,33 +18,41 @@
    - The dashboard toasts what each button just did, and shows an "In call" badge during a call.
 
 ## Deploy changes
-- **Firmware** (`voice_server.py`) → device: **cp + reset**, both (see [FIRMWARE.md](FIRMWARE.md)).
+- **Firmware** (`firmware/voice_server.py`) → device: **copy + reset**, both. Prefer `make deploy`
+  (regenerates `states_gen.py`, copies `main.py` + `states_gen.py`, resets); see [FIRMWARE.md](FIRMWARE.md).
   ```bash
-  ./.venv/bin/python -m py_compile voice_server.py
-  ./.venv/bin/mpremote connect /dev/cu.usbmodem101 fs cp voice_server.py :main.py
+  make deploy            # or make rollback to undo
+  ```
+  Manual equivalent:
+  ```bash
+  ./.venv/bin/python -m py_compile firmware/voice_server.py firmware/states_gen.py
+  ./.venv/bin/mpremote connect /dev/cu.usbmodem101 fs cp firmware/voice_server.py :main.py
+  ./.venv/bin/mpremote connect /dev/cu.usbmodem101 fs cp firmware/states_gen.py :states_gen.py
   ./.venv/bin/mpremote connect /dev/cu.usbmodem101 reset
   ```
-- **Server** (`dashboard.py`, tools, models) → **restart** the process:
+- **Server** (`config/*.yaml`, `server/app.py`, tools, models) → **restart** the process:
   ```bash
-  pkill -f dashboard.py; sleep 1
-  nohup ./.venv/bin/python -u dashboard.py > /tmp/aria_dashboard.log 2>&1 &
+  pkill -f "python -m server"; sleep 1
+  nohup ./.venv/bin/python -u -m server > /tmp/aria_dashboard.log 2>&1 &
   ```
+- After changing a state in `server/state.py`, run `make check-states` to regenerate the firmware
+  fragment (then `make deploy`). `make test` runs the stdlib smoke tests as a quick safety net.
 
 ## Health checks
 ```bash
 ls /dev/cu.usbmodem*                                   # is the board data-cabled?
-./.venv/bin/python -c "import boardctl,json; print(json.loads(boardctl.cmd('STATUS')))"   # ip/rssi/uptime
+./.venv/bin/python -c "import json; from server import boardctl; print(json.loads(boardctl.cmd('STATUS')))"   # ip/rssi/uptime
 curl -s localhost:8000/ >/dev/null && echo "server up"
 grep -E "\[CLAUDE\]|\[TIMING\]" /tmp/aria_dashboard.log | tail   # turn latency (needs ARIA_DEBUG=1)
 ```
 
 ## WiFi (the #1 source of pain)
 - **Board and Mac must be on the same LAN** (`192.168.178.x`). Board IP is **`192.168.178.117`**
-  (in `board.conf`); it keeps this across the FRITZ networks (same bridged subnet).
+  (`board_ip` in `config/device.yaml`); it keeps this across the FRITZ networks (same bridged subnet).
 - **The Mac's network needs internet** — the LLM/STT/TTS calls run on the Mac, not the device.
   We use **`FRITZ!Box 7530 UD_EXT`** (has internet). The base `FRITZ!Box 7530 UD` had *no* internet at
   one point, which made every turn take 45-70 s (SDK retries) — that was the "it's so slow" bug.
-- Board WiFi is **2.4 GHz only**. Change it in `wifi_config.py` → cp + reset. Check signal with
+- Board WiFi is **2.4 GHz only**. Change it in `firmware/wifi_config.py` → cp + reset. Check signal with
   `STATUS` → `rssi` (−67 good, −85+ weak/unreliable).
 
 ## Troubleshooting
@@ -79,18 +88,22 @@ grep -E "\[CLAUDE\]|\[TIMING\]" /tmp/aria_dashboard.log | tail   # turn latency 
   **reset**. Always cp **and** reset. And you need a **USB data cable** (not just power).
 
 **Server changes not taking effect**
-- `dashboard.py` is long-running — you must **restart** it (`pkill -f dashboard.py` then relaunch).
+- The server (`python -m server`) is long-running — you must **restart** it
+  (`pkill -f "python -m server"` then relaunch). This also applies to `config/*.yaml` edits.
 
 ## Files
 | File | Role |
 |---|---|
-| `voice_server.py` | device firmware (deployed as `:main.py`) |
-| `dashboard.py` | the brain (FastAPI server) + `dashboard.html` UI |
-| `boardctl.py` | serialized TCP client to the board |
-| `gemini_ears.py` / `gemini_tts.py` | Gemini STT (orb/call) / multilingual TTS |
-| `agent_tools.py` | keyless tools (weather/time/holidays/trains) |
-| `wifi_config.py` | board WiFi credentials (deployed to board) |
-| `board.conf` | board IP/port for `boardctl` |
+| `firmware/voice_server.py` | device firmware (deployed as `:main.py`) |
+| `firmware/states_gen.py` | generated ring contract (`make check-states`) — deployed alongside `main.py` |
+| `server/` | the brain (FastAPI package): `app.py`, `config.py`, `state.py`, `musiclib.py`, `tools/`, … |
+| `web/index.html` + `web/assets/{styles.css,app.js}` | the single dashboard UI |
+| `server/boardctl.py` | serialized TCP client to the board (reads target from `config/device.yaml`) |
+| `server/gemini_ears.py` / `server/gemini_tts.py` | Gemini STT (orb/call) / multilingual TTS |
+| `server/agent_tools.py` | keyless tools (weather/time/holidays/trains) |
+| `config/server.yaml` / `config/device.yaml` | non-secret config: models/home/timing · board ip/port + fs/hold_ms/wifi |
+| `prompts/system.txt` | the LLM system prompt |
+| `firmware/wifi_config.py` | board WiFi credentials (deployed to board) |
 | `.env` | ANTHROPIC / OPENAI / GOOGLE API keys |
 | `docs/` | this documentation · `MASTERPLAN.md` = roadmap |
 
