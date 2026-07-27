@@ -1,7 +1,7 @@
-"""Pure signal/format helpers — no board, no network, no event loop.
+"""Pure signal/format helpers in `server/audio/dsp.py` — no board, no network, no loop.
 
-These are the functions that move into `server/audio/dsp.py` in the refactor, so
-locking their behaviour down here is what makes that move verifiable.
+(Spoken-duration formatting moved to server/alerts.py, so its tests live in
+tests/test_alerts.py alongside the scheduler that needs it.)
 """
 import audioop
 import math
@@ -197,27 +197,6 @@ class Clamp(unittest.TestCase):
         self.assertEqual(dashboard._clampi(None, 0, 100, 60), 60)
         self.assertEqual(dashboard._clampi("abc", 0, 100, 60), 60)
         self.assertEqual(dashboard._clampi({}, 0, 100, 60), 60)
-
-
-class FormatDuration(unittest.TestCase):
-    """`_fmt_dur` — spoken durations, so plurals and dropped units matter."""
-
-    def test_seconds(self):
-        self.assertEqual(dashboard._fmt_dur(1), "1 second")
-        self.assertEqual(dashboard._fmt_dur(30), "30 seconds")
-
-    def test_minutes_and_seconds(self):
-        self.assertEqual(dashboard._fmt_dur(60), "1 minute")
-        self.assertEqual(dashboard._fmt_dur(90), "1 minute 30 seconds")
-        self.assertEqual(dashboard._fmt_dur(120), "2 minutes")
-
-    def test_hours_drop_the_seconds(self):
-        self.assertEqual(dashboard._fmt_dur(3600), "1 hour")
-        self.assertEqual(dashboard._fmt_dur(3661), "1 hour 1 minute")
-        self.assertEqual(dashboard._fmt_dur(7200), "2 hours")
-
-    def test_zero(self):
-        self.assertEqual(dashboard._fmt_dur(0), "0 seconds")
 
 
 if __name__ == "__main__":

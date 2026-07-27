@@ -34,6 +34,7 @@ from server.audio.stt import Transcriber
 from server.audio.tts import Speech
 from server.music.library import MusicLibrary
 from server.music.player import MusicPlayer
+from server.alerts import AlertScheduler, clock_delay, spoken_duration
 from server import session as sess
 from server.session import DeviceFloor, ListenGate
 
@@ -111,6 +112,13 @@ library = MusicLibrary()
 # `in_call` is injected because call state belongs to the call loop, not the player: it
 # must not resume into a live call between that call's turns.
 player = MusicPlayer(board, library, bus, state, floor, in_call=lambda: _call_active)
+# Timers/alarms/reminders. `speak` is injected so the scheduler doesn't own TTS; alerts
+# persist to alerts.json so a restart doesn't silently drop a pending timer.
+scheduler = AlertScheduler(bus, state, board, floor, speak=lambda *a: _speak(*a),
+                           path=ROOT / "alerts.json",
+                           pings=cfg.server.timing.alert_pings,
+                           gap=cfg.server.timing.alert_gap,
+                           tz=cfg.server.home.tz)
 
 
 # ---------------------------------------------------------------------------
@@ -137,11 +145,6 @@ def _device_available():
 
 last_status = {}      # most recent board telemetry, replayed to newly-connected clients
 last_rtc = {}         # most recent board clock snapshot, likewise replayed
-_alerts = {}          # id -> {"id","fire_at","label"}: pending timers/alarms/reminders
-_alert_seq = 0
-_ALERTS_FILE = ROOT / "alerts.json"  # persist pending alerts so a restart doesn't lose them
-_ringing = {}         # aid -> {"stop": asyncio.Event, "label": str}: alerts sounding right now
-_alert_ringing = False  # any alert sounding -> a device button press dismisses it (see _button_loop)
 MAIN_LOOP = None       # captured on startup so worker threads can schedule alerts
 _call_active = False   # continuous call loop running
 _hangup_requested = False  # end_call tool asked to hang up (after the current reply plays)
@@ -392,181 +395,6 @@ def _clampi(v, lo, hi, default):
         return default
 
 
-def _fmt_dur(secs):
-    m, s = divmod(int(round(secs)), 60)
-    h, m = divmod(m, 60)
-    parts = []
-    if h:
-        parts.append("%d hour%s" % (h, "" if h == 1 else "s"))
-    if m:
-        parts.append("%d minute%s" % (m, "" if m == 1 else "s"))
-    if s and not h:
-        parts.append("%d second%s" % (s, "" if s == 1 else "s"))
-    return " ".join(parts) or "0 seconds"
-
-
-def _clock_delay(hhmm):
-    """Seconds until the next occurrence of a clock time (home tz), or None."""
-    if not hhmm:
-        return None
-    m = re.match(r"^\s*(\d{1,2})[:.h ]?(\d{2})?\s*(am|pm)?\s*$", str(hhmm).strip(), re.I)
-    if not m:
-        return None
-    hh, mm, ap = int(m.group(1)), int(m.group(2) or 0), (m.group(3) or "").lower()
-    if ap == "pm" and hh < 12:
-        hh += 12
-    if ap == "am" and hh == 12:
-        hh = 0
-    if hh > 23 or mm > 59:
-        return None
-    try:
-        from zoneinfo import ZoneInfo
-        now = datetime.datetime.now(ZoneInfo(HOME_TZ))
-    except Exception:
-        return None
-    target = now.replace(hour=hh, minute=mm, second=0, microsecond=0)
-    if target <= now:
-        target += datetime.timedelta(days=1)
-    return (target - now).total_seconds()
-
-
-def _save_alerts():
-    """Persist pending alerts (fire_at is absolute epoch time, so it survives a restart)."""
-    try:
-        _ALERTS_FILE.write_text(json.dumps({"seq": _alert_seq, "alerts": list(_alerts.values())}))
-    except Exception:
-        pass
-
-
-def _load_alerts():
-    """On startup, reload pending timers/alarms/reminders and re-arm the ones still in the
-    future; anything already past fires ~immediately. Called once MAIN_LOOP is running."""
-    global _alert_seq
-    try:
-        data = json.loads(_ALERTS_FILE.read_text())
-    except Exception:
-        return
-    _alert_seq = max(_alert_seq, int(data.get("seq", 0)))
-    now = time.time()
-    for a in data.get("alerts", []):
-        try:
-            aid, fire_at, label = int(a["id"]), float(a["fire_at"]), a["label"]
-        except Exception:
-            continue
-        _alerts[aid] = {"id": aid, "fire_at": fire_at, "label": label}
-        asyncio.create_task(_run_alert(aid, max(1.0, fire_at - now)))
-    _save_alerts()
-
-
-ALERT_PINGS = cfg.server.timing.alert_pings   # gentle attention pings when a timer fires
-ALERT_GAP = cfg.server.timing.alert_gap       # seconds between pings; self-stops after the last
-
-
-def _alerts_payload():
-    """A JSON-safe snapshot of everything pending or sounding, for the dashboard panel.
-    Countdowns tick client-side from fire_at, so we only push this list when it changes."""
-    now = time.time()
-    items = [{"id": a["id"], "label": a["label"], "fire_at": round(a["fire_at"], 1),
-              "remaining": max(0, round(a["fire_at"] - now)), "ringing": False}
-             for a in sorted(_alerts.values(), key=lambda a: a["fire_at"])]
-    for aid, r in _ringing.items():
-        items.append({"id": aid, "label": r["label"], "fire_at": round(now, 1),
-                      "remaining": 0, "ringing": True})
-    return items
-
-
-async def _emit_alerts():
-    await emit("alerts", items=_alerts_payload())
-
-
-def _emit_alerts_soon():
-    """Push the alerts list from a worker thread (tool handlers run off the loop)."""
-    _emit_soon("alerts", items=_alerts_payload())
-
-
-def _dismiss_ringing(which=None):
-    """Silence a sounding alert (or all of them).
-
-    Sets each alert's stop Event so its _run_alert loop wakes and stops, and cancels the
-    device floor **only if an alert currently holds it**, so an announcement that's
-    mid-playback cuts off at once (Stop feels instant). Scoping that cancel to the alert
-    activity is the fix for dismissing a timer also killing unrelated music or speech —
-    it used to trip one global interrupt flag that every playback loop watched.
-    Must be called on the main loop.
-    """
-    n = 0
-    for aid, r in list(_ringing.items()):
-        if (which is None or aid == which) and not r["stop"].is_set():
-            r["stop"].set()
-            n += 1
-    if n:
-        floor.cancel(sess.ALERT)
-    return n
-
-
-def _schedule(delay, label):
-    """Register a pending alert and arm its firing coroutine on the main loop."""
-    global _alert_seq
-    if MAIN_LOOP is None or not delay:
-        return None
-    delay = max(1, int(delay))
-    _alert_seq += 1
-    aid = _alert_seq
-    _alerts[aid] = {"id": aid, "fire_at": time.time() + delay, "label": label}
-    _save_alerts()
-    asyncio.run_coroutine_threadsafe(_run_alert(aid, delay), MAIN_LOOP)
-    _emit_alerts_soon()                          # refresh the dashboard timer panel live
-    return aid
-
-
-async def _run_alert(aid, delay):
-    """Wait for the timer, then sound a GENTLE, self-limiting alert: a soft two-note chime
-    plus a single spoken announcement, followed by a couple of quiet reminder chimes spaced
-    ~18s apart — then it stops on its own (never escalates, never rings forever). Dismiss it
-    at any time (any button on the device, or Stop on the dashboard) and it goes quiet at
-    once. Each ping claims the device floor, so it can't interleave with a reply or a call."""
-    global _alert_ringing
-    try:
-        await asyncio.sleep(delay)
-    except asyncio.CancelledError:
-        return
-    a = _alerts.pop(aid, None)
-    if a is None:
-        return                                   # cancelled while waiting
-    _save_alerts()                               # it fired — drop it from the persisted set
-    label = a["label"]
-    stop = asyncio.Event()
-    _ringing[aid] = {"stop": stop, "label": label}
-    _alert_ringing = True
-    await _emit_alerts()                          # dashboard shows it as "ringing" with a Stop button
-    try:
-        for i in range(ALERT_PINGS):
-            if stop.is_set():
-                break
-            async with floor.claim(sess.ALERT) as lease:
-                if stop.is_set():
-                    break
-                await emit("info", msg="⏰ %s" % label)
-                await set_state("speaking")
-                try:
-                    for hz, ms in [(880, 170), (1175, 230)]:      # soft, friendly two-note chime
-                        await asyncio.to_thread(board.command, "TONE %d %d" % (hz, ms))
-                    if i == 0:                                    # announce once, calmly
-                        await _speak(lease, label, "warm and gentle, not urgent")
-                except Exception as e:
-                    await emit("error", msg="alert: %s" % e)
-                await set_state("idle")
-            if i < ALERT_PINGS - 1:                               # wait, but wake early on dismiss
-                try:
-                    await asyncio.wait_for(stop.wait(), timeout=ALERT_GAP)
-                except asyncio.TimeoutError:
-                    pass
-    finally:
-        _ringing.pop(aid, None)
-        _alert_ringing = bool(_ringing)
-        await _emit_alerts()
-
-
 def _light_result(resp, ok):
     if resp is None:
         return _OFFLINE
@@ -660,17 +488,20 @@ def _tool_set_timer(inp):
         return "How long should the timer run?"
     label = (inp.get("label") or "").strip()
     msg = "%s timer is done." % label if label else "Your timer is done."
-    return "Timer set for %s." % _fmt_dur(secs) if _schedule(secs, msg) else _OFFLINE
+    if not scheduler.schedule(secs, msg):
+        return _OFFLINE
+    return "Timer set for %s." % spoken_duration(secs)
 
 
 def _tool_set_alarm(inp):
-    delay = _clock_delay(inp.get("at"))
+    delay = clock_delay(inp.get("at"), HOME_TZ)
     if not delay:
         return "What time should the alarm go off? Give a time like 7:30."
     label = (inp.get("label") or "").strip()
     msg = "%s." % label if label else "Your alarm is going off."
-    return ("Alarm set for %s, %s from now." % (inp.get("at"), _fmt_dur(delay))
-            if _schedule(delay, msg) else _OFFLINE)
+    if not scheduler.schedule(delay, msg):
+        return _OFFLINE
+    return "Alarm set for %s, %s from now." % (inp.get("at"), spoken_duration(delay))
 
 
 def _tool_set_reminder(inp):
@@ -678,52 +509,48 @@ def _tool_set_reminder(inp):
     if not text:
         return "What should I remind you about?"
     if inp.get("at"):
-        delay, when = _clock_delay(inp.get("at")), "at %s" % inp.get("at")
+        delay, when = clock_delay(inp.get("at"), HOME_TZ), "at %s" % inp.get("at")
     elif inp.get("in_minutes") is not None:
         delay = _clampi(inp.get("in_minutes"), 0, 10080, 0) * 60
-        when = "in %s" % _fmt_dur(delay) if delay else None
+        when = "in %s" % spoken_duration(delay) if delay else None
     else:
         delay, when = None, None
     if not delay:
         return "When should I remind you — in how many minutes, or at what time?"
-    return ("Okay, I'll remind you %s: %s" % (when, text)
-            if _schedule(delay, "Reminder: %s" % text) else _OFFLINE)
+    if not scheduler.schedule(delay, "Reminder: %s" % text):
+        return _OFFLINE
+    return "Okay, I'll remind you %s: %s" % (when, text)
 
 
 def _tool_list_alerts(inp):
-    if not _alerts:
+    if not scheduler.pending:
         return "You have no timers, alarms, or reminders set."
     now = time.time()
-    items = sorted(_alerts.values(), key=lambda a: a["fire_at"])
     return "Pending: " + "; ".join(
-        "number %d, %s, in %s" % (a["id"], a["label"], _fmt_dur(max(0, a["fire_at"] - now)))
-        for a in items) + "."
+        "number %d, %s, in %s" % (a["id"], a["label"],
+                                  spoken_duration(max(0, a["fire_at"] - now)))
+        for a in scheduler.sorted_pending()) + "."
 
 
 def _tool_cancel_alert(inp):
     which = str(inp.get("which") or "").strip().lower()
     if which in ("all", "everything", ""):
-        n = len(_alerts) + len(_ringing)
-        _alerts.clear()
-        if _ringing and MAIN_LOOP is not None:
-            MAIN_LOOP.call_soon_threadsafe(_dismiss_ringing)   # silence anything sounding
-        _save_alerts()
-        _emit_alerts_soon()
+        n = scheduler.cancel_all()
+        scheduler.publish_soon()
         return "Cancelled all %d." % n if n else "There's nothing to cancel."
+    # By id first ("cancel number 2"), then by label ("cancel the pasta timer"). A numeric
+    # request that matches no id still falls through to the label search, so a label that
+    # happens to start with a digit ("5 minute break") is still reachable.
     try:
-        if _alerts.pop(int(which.lstrip("#")), None):
-            _save_alerts()
-            _emit_alerts_soon()
-            return "Cancelled that one."
+        aid = int(which.lstrip("#"))
     except ValueError:
-        pass
-    for aid, a in list(_alerts.items()):
-        if which in a["label"].lower():
-            _alerts.pop(aid)
-            _save_alerts()
-            _emit_alerts_soon()
-            return "Cancelled that one."
-    return "I couldn't find that timer or alarm."
+        aid = None
+    if aid is None or not scheduler.cancel(aid):
+        aid = scheduler.find_by_label(which)
+        if aid is None or not scheduler.cancel(aid):
+            return "I couldn't find that timer or alarm."
+    scheduler.publish_soon()
+    return "Cancelled that one."
 
 
 # ---- register every tool as a {definition, description, handler} unit ----
@@ -876,7 +703,8 @@ async def _capture_loop():
     MAIN_LOOP = asyncio.get_running_loop()
     bus.bind(MAIN_LOOP)                            # let worker threads publish events
     state.configure(bus, MAIN_LOOP, _board_cmd)    # wire transitions to the bus + board
-    _load_alerts()                       # re-arm timers/alarms/reminders that outlived a restart
+    scheduler.bind(MAIN_LOOP)            # worker threads can arm alerts from tools
+    scheduler.load()                     # re-arm alerts that outlived a restart
     asyncio.create_task(_status_loop())
     asyncio.create_task(_button_loop())
 
@@ -901,35 +729,34 @@ async def api_states():
 @app.get("/api/alerts")
 async def api_alerts():
     """Pending + sounding timers/alarms/reminders for the dashboard panel."""
-    return {"items": _alerts_payload()}
+    return {"items": scheduler.payload()}
 
 
 @app.post("/api/alerts/dismiss")
 async def api_alerts_dismiss():
     """Silence every currently-sounding alert."""
-    return {"dismissed": _dismiss_ringing()}
+    return {"dismissed": scheduler.dismiss()}
 
 
 @app.post("/api/alerts/snooze")
 async def api_alerts_snooze(minutes: int = Body(5, embed=True)):
     """Silence what's sounding and re-arm each one N minutes later (default 5)."""
     mins = _clampi(minutes, 1, 180, 5)
-    labels = [r["label"] for r in _ringing.values()]
-    _dismiss_ringing()
-    for lbl in labels:
-        _schedule(mins * 60, lbl)
+    labels = [r["label"] for r in scheduler.ringing.values()]
+    scheduler.dismiss()
+    for label in labels:
+        scheduler.schedule(mins * 60, label)
     return {"snoozed": len(labels), "minutes": mins}
 
 
 @app.post("/api/alerts/{aid}/cancel")
 async def api_alert_cancel(aid: int):
     """Cancel one pending timer, or silence it if it's already sounding."""
-    if aid in _ringing:
-        _dismiss_ringing(aid)
+    if aid in scheduler.ringing:
+        scheduler.dismiss(aid)
         return {"ok": True}
-    if _alerts.pop(aid, None) is not None:
-        _save_alerts()
-        await _emit_alerts()
+    if scheduler.cancel(aid):
+        await scheduler.publish()
         return {"ok": True}
     return {"ok": False}
 
@@ -950,8 +777,8 @@ async def _replay(ws):
         await bus.send_one(ws, "status", **last_status)
     if last_rtc:
         await bus.send_one(ws, "rtc", **last_rtc)
-    if _alerts or _ringing:                      # fill the timer panel right away
-        await bus.send_one(ws, "alerts", items=_alerts_payload())
+    if scheduler.pending or scheduler.ringing:   # fill the timer panel right away
+        await bus.send_one(ws, "alerts", items=scheduler.payload())
     ms = player.snapshot()                       # re-show the media card mid-track
     if ms.get("track"):
         await bus.send_one(ws, "nowplaying", **ms)
@@ -1284,9 +1111,9 @@ async def _button_loop():
             continue
         if btn:
             fast_until = time.time() + 10      # a press -> stay responsive for quick follow-ups
-        if _alert_ringing:                     # a timer is sounding -> ANY press just dismisses it
+        if scheduler.any_ringing:              # a timer is sounding -> ANY press just dismisses it
             if btn:
-                _dismiss_ringing()
+                scheduler.dismiss()
                 await emit("info", msg="⏰ Dismissed")
             continue                           # don't also treat the press as talk/volume/etc.
         # Reflect every press on the dashboard with what it means (info -> on-screen toast).

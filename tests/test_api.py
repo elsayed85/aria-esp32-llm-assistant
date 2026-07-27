@@ -151,9 +151,9 @@ class Alerts(ApiBase):
 
     def test_cancel_pending_id(self):
         dashboard._tool_set_timer({"minutes": 5})
-        aid = next(iter(dashboard._alerts))
+        aid = next(iter(dashboard.scheduler.pending))
         self.assertEqual(self.client.post("/api/alerts/%d/cancel" % aid).json(), {"ok": True})
-        self.assertEqual(dashboard._alerts, {})
+        self.assertEqual(dashboard.scheduler.pending, {})
 
     def test_snooze_with_nothing_ringing(self):
         r = self.client.post("/api/alerts/snooze", json={"minutes": 7}).json()

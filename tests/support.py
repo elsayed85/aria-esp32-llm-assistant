@@ -38,8 +38,7 @@ class IsolatedApp:
     redirects alert persistence at a temp file. Mix in *before* TestCase.
     """
 
-    _PATCHED = ("_ALERTS_FILE", "_alerts", "_alert_seq", "_ringing", "_alert_ringing",
-                "gemini_ears", "_call_active", "_hangup_requested")
+    _PATCHED = ("gemini_ears", "_call_active", "_hangup_requested")
 
     board_calls = None
 
@@ -66,11 +65,13 @@ class IsolatedApp:
         dashboard.recorder.record_vad = _no_audio
         dashboard.recorder.record_ptt = _no_audio
         dashboard.gemini_ears = None            # fall back to the board VAD path above
-        dashboard._ALERTS_FILE = Path(self._tmpdir.name) / "alerts.json"
-        dashboard._alerts = {}
-        dashboard._alert_seq = 0
-        dashboard._ringing = {}
-        dashboard._alert_ringing = False
+        # Point alert persistence at a temp file and start from an empty set, so a test
+        # run can neither read nor rewrite the live alerts.json.
+        self._saved_alert_path = dashboard.scheduler.path
+        dashboard.scheduler.path = Path(self._tmpdir.name) / "alerts.json"
+        dashboard.scheduler.pending = {}
+        dashboard.scheduler.ringing = {}
+        dashboard.scheduler._seq = 0
         dashboard._call_active = False
         dashboard._hangup_requested = False
         dashboard.floor._lease = None        # nothing owns the device
@@ -78,6 +79,9 @@ class IsolatedApp:
         dashboard.history.clear()
 
     def tearDown(self):
+        dashboard.scheduler.path = self._saved_alert_path
+        dashboard.scheduler.pending = {}
+        dashboard.scheduler.ringing = {}
         dashboard.board.command = self._saved_cmd
         dashboard.board.probe = self._saved_probe
         dashboard.recorder.record_vad = self._saved_vad
