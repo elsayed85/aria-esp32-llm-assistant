@@ -319,12 +319,12 @@ class WebSocketReplay(ApiBase):
             self.assertEqual(len(seen["alerts"]["items"]), 1)
 
     def test_replays_the_call_flag_when_in_a_call(self):
-        dashboard._call_active = True
+        dashboard.call._active = True
         try:
             with self.client.websocket_connect("/ws") as ws:
                 self.assertTrue(self._drain_until(ws, "call")["call"]["active"])
         finally:
-            dashboard._call_active = False
+            dashboard.call._active = False
 
     def test_replays_now_playing_when_a_track_is_loaded(self):
         dashboard.player.current = ("/nope/missing.mp3", "Missing Song")

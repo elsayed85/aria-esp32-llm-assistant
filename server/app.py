@@ -36,6 +36,8 @@ from server.music.library import MusicLibrary
 from server.music.player import MusicPlayer
 from server.alerts import AlertScheduler, clock_delay, spoken_duration
 from server.brain import Brain
+from server.brain.call import CallSession
+from server.brain.turn import TurnRunner
 from server import session as sess
 from server.session import DeviceFloor, ListenGate
 
@@ -113,13 +115,18 @@ speech = Speech(oai, TTS_MODEL, VOICE, DEFAULT_DELIVERY)
 library = MusicLibrary()
 # `in_call` is injected because call state belongs to the call loop, not the player: it
 # must not resume into a live call between that call's turns.
-player = MusicPlayer(board, library, bus, state, floor, in_call=lambda: _call_active)
+player = MusicPlayer(board, library, bus, state, floor, in_call=lambda: call.active)
 # Timers/alarms/reminders. `speak` is injected so the scheduler doesn't own TTS; alerts
 # persist to alerts.json so a restart doesn't silently drop a pending timer.
 brain = Brain(claude, tool_registry, state, MODEL, MAX_TOKENS, TOOL_ROUNDS,
               SYSTEM, DEFAULT_DELIVERY, tz=HOME_TZ, city=cfg.server.home.city,
               max_turns=cfg.server.models.history_turns, debug=_dbg)
-scheduler = AlertScheduler(bus, state, board, floor, speak=lambda *a: _speak(*a),
+turns = TurnRunner(brain, speech, stt, recorder, board, bus, state, floor, listen_gate,
+                   player, ears=gemini_ears, in_call=lambda: call.active, debug=_dbg)
+call = CallSession(turns, board, bus, state, floor, listen_gate,
+                   max_empties=cfg.server.timing.call_max_empties,
+                   btn_swallow=cfg.server.timing.btn_swallow)
+scheduler = AlertScheduler(bus, state, board, floor, speak=turns.speak,
                            path=ROOT / "alerts.json",
                            pings=cfg.server.timing.alert_pings,
                            gap=cfg.server.timing.alert_gap,
@@ -150,19 +157,6 @@ def _device_available():
 last_status = {}      # most recent board telemetry, replayed to newly-connected clients
 last_rtc = {}         # most recent board clock snapshot, likewise replayed
 MAIN_LOOP = None       # captured on startup so worker threads can schedule alerts
-_call_active = False   # continuous call loop running
-_hangup_requested = False  # end_call tool asked to hang up (after the current reply plays)
-_call_task = None
-CALL_MAX_EMPTIES = cfg.server.timing.call_max_empties   # silent listens before a call auto-hangs-up
-#                        so an abandoned call stops the orb sitting on "Listening" forever
-_pending_speech = None # wav queued by the speak_text tool (Gemini multilingual voice)
-# When the SERVER stops a recording (hang up / interrupt) it closes the board's mic
-# socket; the firmware can't tell that from a real K2 press, so it latches a phantom
-# "k2"/"call". Swallow the first button read for a short grace after such a stop, so the
-# button loop doesn't spontaneously start a talk turn / restart the call ("it shows
-# speaking even though the device isn't"). Best-effort — the real fix is in firmware.
-_swallow_press_until = 0.0
-BTN_SWALLOW = cfg.server.timing.btn_swallow   # seconds to swallow one phantom press after a stop
 emit = bus.emit               # await emit(type, **data) -> every connected dashboard
 
 
@@ -188,7 +182,7 @@ async def _emit_status():
     # ever missed the call=False event (e.g. a device-side hang-up during a WS hiccup).
     # This loop only runs when NOT in a call, so this is always False here — used purely
     # to clear a lingering call UI, never to toggle one mid-call.
-    data["call"] = _call_active
+    data["call"] = call.active
     last_status.clear()
     last_status.update(data)
     await emit("status", **data)
@@ -217,8 +211,8 @@ async def _status_loop():
         _stuck_limit = state.stuck_limit()
         if _stuck_limit and state.age() > _stuck_limit:
             await emit("error", msg="recovered a stuck '%s' — check the device/WiFi" % state.current())
-            if _call_active:
-                await _end_call()
+            if call.active:
+                await call.end()
             else:
                 await set_state("idle")
         if bus.watching:
@@ -228,7 +222,7 @@ async def _status_loop():
             # 'listening'/'speaking' when the device isn't. The browser ignores a
             # re-assert of the state it already shows, so there's no flicker.
             await emit("state", state=state.current())
-            idle = state.current() == "idle" and not _call_active and not floor.streaming
+            idle = state.current() == "idle" and not call.active and not floor.streaming
             if active.get("connected") and idle:
                 await _emit_status()
                 if n % RTC_EVERY == 0:
@@ -346,10 +340,8 @@ def _fw_result(resp, ok):
 
 # ---- device / scheduler / speech tool handlers (registered below) ----
 def _tool_end_call(inp):
-    global _hangup_requested
-    if not _call_active:
+    if not call.request_hangup():
         return "There's no active call right now, so there's nothing to hang up."
-    _hangup_requested = True    # the call loop ends after this reply is spoken
     return "Okay — say a short goodbye; I'll hang up right after."
 
 
@@ -402,14 +394,14 @@ def _tool_speak_text(inp):
         return "What should I say, and in which language?"
     if not _device_available():
         return "The device isn't connected right now, so I can't play it."
-    if floor.streaming or player.queue or _pending_speech:
+    if floor.streaming or player.queue or turns.speech_pending:
         return "The device is busy playing something — try again in a moment."
     try:
         raw = gemini_tts.synthesize(text, voice=inp.get("voice"), style=inp.get("style"))
         final = scratch("speak")
         subprocess.run(["afconvert", "-f", "WAVE", "-d", "LEI16@16000", "-c", "1", raw, final],
                        check=True)
-        _queue_speech(final)        # _play_pending_speech plays it, then discards it
+        turns.queue_speech(final)        # played right after the reply, then discarded
         return "Ready — I'll say that on the speaker right after this."
     except Exception as e:
         return "Sorry, I couldn't generate that voice clip (%s)." % e
@@ -511,124 +503,6 @@ tool_registry.register(Tool("cancel_alert", _DEV["cancel_alert"], _tool_cancel_a
 tool_registry.register(Tool("end_call", _DEV["end_call"], _tool_end_call))
 
 
-async def _speak_streaming(lease, text, delivery=None):
-    """Speak the first sentence the moment its audio is ready, while the rest of the reply
-    is still being generated — so time-to-first-word is ~one short TTS call instead of the
-    whole reply. `speech.plan()` decides the clips (two at most; see its docstring).
-    Checks the lease between the two clips, so a barge-in / hang-up drops the remainder."""
-    clips = speech.plan(text)
-    if len(clips) <= 1:
-        await _speak(lease, text, delivery)
-        return
-    head, tail = clips
-    _t = time.time()
-    tail_task = asyncio.create_task(asyncio.to_thread(speech.synth, tail, delivery, "_1"))
-    head_wav = await asyncio.to_thread(speech.synth, head, delivery, "_0")  # made alongside tail
-    _dbg("[TIMING] tts first-sentence=%.1fs" % (time.time() - _t))
-    await set_state("speaking")             # first clip is ready — the device speaks NOW
-    try:
-        await _play_with_viz(lease, head_wav)   # first words out fast; the rest keeps generating
-    finally:
-        discard(head_wav)
-    if lease.stopped:
-        # asyncio.to_thread can't truly abort the in-flight TTS call, so let it finish in
-        # the background and discard its clip. Cancelling only detaches the future — the
-        # thread still writes the file, which would then leak.
-        tail_task.add_done_callback(
-            lambda t: discard(None if t.cancelled() or t.exception() else t.result()))
-        return
-    tail_wav = await tail_task
-    try:
-        await _play_with_viz(lease, tail_wav)
-    finally:
-        discard(tail_wav)
-
-
-async def _play_with_viz(lease, wav, fps=30, punch=False):
-    """Play a WAV on the board while streaming its live loudness to the browser.
-
-    Interruptible: when the LEASE is cancelled we stop the viz and stop feeding the board
-    (which then drains its buffer and falls silent). Scoped to this activity, so silencing
-    a timer can't stop unrelated music. punch=True uses a beat-emphasis envelope (music).
-    """
-    levels = await asyncio.to_thread(wav_levels, wav, fps, punch)
-    with lease.streaming():
-        play_task = asyncio.create_task(
-            asyncio.to_thread(board.play_wav, wav, lambda: lease.stopped))
-        dt = 1.0 / fps
-        for lv in levels:
-            if lease.stopped:
-                break
-            await emit("level", v=round(lv, 3))
-            await asyncio.sleep(dt)
-        await emit("level", v=0)
-        try:
-            await play_task
-        except Exception as e:
-            await emit("error", msg="play: %s" % e)
-
-
-async def _speak(lease, text, delivery=None):
-    _t = time.time()
-    wav = await asyncio.to_thread(speech.synth, text, delivery)
-    _dbg("[TIMING] tts+afconvert=%.1fs" % (time.time() - _t)); _t = time.time()
-    await set_state("speaking")             # audio is ready — the device speaks NOW
-    try:
-        await _play_with_viz(lease, wav)
-    finally:
-        discard(wav)
-    _dbg("[TIMING] play=%.1fs" % (time.time() - _t))
-
-
-def _queue_speech(path):
-    global _pending_speech
-    _pending_speech = path
-
-
-async def _play_pending_speech(lease):
-    """If the speak_text tool queued a Gemini voice clip, play it after the reply.
-    Runs under the caller's lease — it is part of the same turn, not a new claim."""
-    global _pending_speech
-    if not _pending_speech:
-        return
-    path, _pending_speech = _pending_speech, None
-    try:
-        await emit("info", msg="🗣 multilingual voice")
-        await set_state("speaking")
-        await _play_with_viz(lease, path)
-    except Exception as e:
-        await emit("error", msg="speak_text: %s" % e)
-    finally:
-        discard(path)
-
-
-async def _respond(text):
-    """One assistant turn: Claude(+tools) → adaptive speech → any queued music.
-
-    Holds the floor for the WHOLE turn, LLM time included, so a typed message can't
-    interleave with the call loop and corrupt the conversation history. The device only
-    counts as streaming while audio is actually playing (see Lease.streaming), which is
-    what the telemetry poller and the busy responses check.
-    """
-    async with floor.claim(sess.SPEECH) as lease:
-        _t = time.time()
-        reply, delivery = await asyncio.to_thread(brain.reply, text)
-        _dbg("[TIMING] claude(+tools)=%.1fs reply_len=%d" % (time.time() - _t, len(reply)))
-        await emit("reply", text=reply)
-        # Stay in "thinking" while the reply's TTS is still generating — the device is
-        # silent then. _speak_streaming / _speak flip to "speaking" the moment audio
-        # actually starts on the board, so the caption matches what the device is doing.
-        try:
-            await _speak_streaming(lease, reply, delivery)
-        except Exception as e:
-            await emit("error", msg="speak: %s" % e)
-        await _play_pending_speech(lease)
-    if player.queue and not player.running:
-        # Started after releasing the floor, so the player can take it for its first track.
-        player.start()
-    return reply
-
-
 # ---------- routes ----------
 @app.on_event("startup")
 async def _capture_loop():
@@ -704,7 +578,7 @@ async def _replay(ws):
     """
     await bus.send_one(ws, "info", msg="connected to dashboard")
     await bus.send_one(ws, "state", state=state.current())
-    if _call_active:
+    if call.active:
         await bus.send_one(ws, "call", active=True)
     if last_status:
         await bus.send_one(ws, "status", **last_status)
@@ -814,61 +688,11 @@ async def api_say(text: str = Body(..., embed=True)):
 async def api_ask(text: str = Body(..., embed=True)):
     await emit("you", text=text)
     await set_state("thinking")
-    reply = await _respond(text)
+    reply = await turns.respond(text)
     await set_state("idle")
     return {"reply": reply}
 
 
-SILENCE_MS = 1300     # trailing silence before we decide you've finished (tunable)
-
-
-async def _listen_once():
-    """One VAD listening turn; streams live mic loudness. Returns transcript or ''."""
-    listen_gate.reset()
-    in_call = _call_active
-    await set_state("listening")
-    loop = asyncio.get_running_loop()
-
-    def on_level(v):
-        try:
-            asyncio.run_coroutine_threadsafe(emit("level", v=round(v, 3)), loop)
-        except Exception:
-            pass
-
-    # stop early if the user taps stop, or (in a call) if the call was hung up
-    def should_stop():
-        return listen_gate.stopped or (in_call and not _call_active)
-
-    # Primary: Gemini Live "ears" — speech-aware VAD + transcription in one, so
-    # noise doesn't trigger it and it returns the text directly (no Whisper).
-    # In a call, pass the device hang-up fast-path and suppress the per-turn 'go' beep.
-    if gemini_ears is not None:
-        try:
-            text = await gemini_ears.listen(board, loop, on_level=on_level, should_stop=should_stop,
-                                            max_secs=15, silence_ms=700,
-                                            hangup_check=(_device_hangup_check if in_call else None),
-                                            beep=not in_call)
-            await emit("level", v=0)
-            if not text:
-                return ""
-            await set_state("thinking")
-            return text
-        except Exception as e:
-            await emit("error", msg="gemini ears failed (%s) — using fallback VAD" % e)
-
-    # Fallback: on-board energy VAD + OpenAI Whisper.
-    wav = scratch("rec_vad")
-    try:
-        res = await asyncio.to_thread(recorder.record_vad, wav, 15, SILENCE_MS, 6000,
-                                      on_level, should_stop, not in_call)
-        await emit("level", v=0)
-        if not res.get("heard"):
-            return ""
-        await set_state("thinking")
-        text = await asyncio.to_thread(stt.transcribe, wav)
-    finally:
-        discard(wav)
-    return text or ""
 
 
 @app.post("/api/stop_listening")
@@ -880,67 +704,15 @@ async def api_stop_listening():
 @app.post("/api/converse")
 async def api_converse():
     """Single voice turn (kept for one-shot use; the orb uses call mode)."""
-    text = await _listen_once()
+    text = await turns.listen(hangup_check=call.device_hangup_check)
     if not text:
         await emit("you", text="(didn’t catch anything — tap and try again)")
         await set_state("idle")
         return {"text": "", "reply": ""}
     await emit("you", text=text)
-    reply = await _respond(text)
+    reply = await turns.respond(text)
     await set_state("idle")
     return {"text": text, "reply": reply}
-
-
-async def _call_loop():
-    """Continuous hands-free call: listen → reply → listen … until hung up."""
-    global _call_active, _hangup_requested, _swallow_press_until
-    await emit("info", msg="📞 call started — just talk; hold the talk button to hang up")
-    empties = 0
-    while _call_active and not _hangup_requested:
-        try:
-            text = await _listen_once()
-            if not _call_active:                       # device hold already tore it down (fast-path)
-                break
-            if await _call_hangup_pending():           # K2-hold latched a hang-up between turns
-                await _end_call(); break
-            if not text:
-                empties += 1
-                await set_state("idle")
-                if empties >= CALL_MAX_EMPTIES:
-                    # Nobody's talking — end the call so the orb doesn't sit on "Listening"
-                    # forever (an abandoned call was the "it's always Listening" report).
-                    await emit("info", msg="📞 no answer — ending the call")
-                    await _end_call(); break
-                if empties == 1:
-                    await emit("info", msg="still listening — say something, or hold talk to hang up")
-                await asyncio.sleep(0.25)
-                continue
-            empties = 0
-            await emit("you", text=text)
-            await _respond(text)     # Claude may call end_call here -> _hangup_requested
-            if not _call_active or _hangup_requested:
-                break
-            if await _call_hangup_pending():
-                await _end_call(); break
-        except Exception as e:
-            await emit("error", msg="call: %s" % e)
-        if _call_active:
-            await set_state("idle")
-    _call_active = False
-    _hangup_requested = False
-    # Swallow the phantom K2/call latch the firmware leaves when we close the mic
-    # socket, so the button loop doesn't auto-restart a turn/call after we hang up.
-    _swallow_press_until = time.time() + BTN_SWALLOW
-    # Reset the orb/caption + device ring and drop the call badge FIRST, so the UI
-    # returns to rest instantly — the confirmation tone below can block for seconds
-    # if the board is slow/unreachable, and we don't want the pill stuck until then.
-    await set_state("idle")
-    await emit("call", active=False)
-    try:
-        await asyncio.to_thread(board.command, "TONE 520 120")   # audible hang-up confirmation
-    except Exception:
-        pass
-    await emit("info", msg="📞 call ended")
 
 
 # ---------- hardware buttons (press-to-talk) ----------
@@ -949,39 +721,12 @@ async def _call_loop():
 # usable with no laptop interaction: press and talk.
 
 
-async def _listen_fast():
-    """Press-to-talk listen: board energy-VAD + Whisper. Starts capturing almost
-    instantly with green reactive waves — no cloud-session setup lag (that lag made
-    button turns miss the first words). The press is the start signal, so we don't
-    need Gemini's noise-robust VAD here."""
-    listen_gate.reset()
-    await set_state("listening")
-    loop = asyncio.get_running_loop()
-
-    def on_level(v):
-        try:
-            asyncio.run_coroutine_threadsafe(emit("level", v=round(v, 3)), loop)
-        except Exception:
-            pass
-
-    wav = scratch("rec_ptt")
-    try:
-        res = await asyncio.to_thread(recorder.record_ptt, wav, 15, 1200, on_level, lambda: listen_gate.stopped)
-        await emit("level", v=0)
-        if res.get("dur", 0) < 0.4:                # essentially nothing captured
-            return ""
-        await set_state("thinking")
-        return (await asyncio.to_thread(stt.transcribe, wav)) or ""   # Whisper decides
-    finally:
-        discard(wav)
-
-
 async def _button_converse():
     """One press-to-talk turn: listen -> respond. Feedback is sound + colour together:
     a 'go' beep on listen (firmware), reactive green/violet waves while you talk / it
     speaks, and an audible low tone + red blink if nothing was caught."""
     try:
-        text = await _listen_fast()   # beep cue -> capture from t0 -> normalize -> Whisper (fast)
+        text = await turns.listen_ptt()   # beep cue -> capture from t0 -> normalize -> Whisper (fast)
         if not text:
             await asyncio.to_thread(board.command, "TONE 300 150")   # audible 'didn't catch'
             await set_state("error")                                # red blink (auto-reverts to idle)
@@ -991,7 +736,7 @@ async def _button_converse():
                 await set_state("idle")
             return
         await emit("you", text=text)
-        await _respond(text)
+        await turns.respond(text)
         await set_state("idle")
     except Exception as e:
         await emit("error", msg="button talk: %s" % e)
@@ -1018,7 +763,6 @@ async def _button_loop():
     (0.25s) right after any activity, then eases to 0.8s when nothing's happening — this
     cuts idle TCP churn/contention on the weak-WiFi board. Presses are latched on-board,
     so a slower idle poll never misses one, it just adds a little pickup latency."""
-    global _swallow_press_until
     await asyncio.sleep(2.0)
     try:                                              # drain any button latched on the board
         await asyncio.to_thread(board.command, "BTNGET")   # BEFORE we start acting on presses,
@@ -1027,7 +771,7 @@ async def _button_loop():
     fast_until = 0.0
     while True:
         await asyncio.sleep(0.25 if time.time() < fast_until else 0.8)
-        if state.current() != "idle" or _call_active or floor.streaming:
+        if state.current() != "idle" or call.active or floor.streaming:
             fast_until = time.time() + 10      # activity now -> poll snappily once it frees up
             continue                           # half-duplex: don't poll mid-turn
         try:
@@ -1035,11 +779,11 @@ async def _button_loop():
         except Exception:
             continue
         btn = data.get("btn")
-        if btn and time.time() < _swallow_press_until:
+        if btn and call.swallowing():
             # phantom latch left by a just-ended call/record (the firmware can't tell our
             # mic-socket close from a real K2 press). Consume it once so it doesn't
             # spontaneously start a turn/call — the #1 "orb shows speaking on its own" bug.
-            _swallow_press_until = 0.0
+            call.consume_swallow()
             fast_until = time.time() + 3
             continue
         if btn:
@@ -1058,86 +802,20 @@ async def _button_loop():
             await emit("info", msg="🎤 Talk — listening for one turn")
             asyncio.create_task(_button_converse())
         elif btn == "call":                    # K2 held ~0.7s = start a hands-free call
-            await _start_call()                # the call loop announces "📞 call started"
+            await call.start()                # the call loop announces "📞 call started"
         elif btn == "boot":                    # new conversation
             asyncio.create_task(_button_reset())   # announces "🆕 new conversation — memory cleared"
 
 
-async def _start_call():
-    """Begin a hands-free call loop (listen → reply → repeat). Idempotent. Used by
-    the dashboard orb AND the device (hold the talk button)."""
-    global _call_active, _call_task, _hangup_requested
-    if _call_active:
-        return False
-    _hangup_requested = False        # clear any stale hang-up flag from a prior call
-    active["connected"] = True
-    _call_active = True
-    await emit("call", active=True)          # sync the browser orb into call UI
-    await set_state("connecting")            # show 'connecting' until the first listen starts
-    _call_task = asyncio.create_task(_call_loop())
-    return True
-
-
-async def _end_call():
-    """Hang up the active call, cutting any in-flight speech so it's instant."""
-    global _call_active, _swallow_press_until
-    _call_active = False
-    listen_gate.stop()
-    floor.cancel()             # cut whatever is playing so hang-up is instant
-    _swallow_press_until = time.time() + BTN_SWALLOW   # eat the phantom latch the mic-socket close leaves
-    await emit("call", active=False)
-    # Clear the orb/caption (and the device ring) right away instead of waiting for
-    # the call loop to wind down through _listen_once + the blocking hang-up tone —
-    # that lag is what left the dashboard stuck on "Listening"/"Speaking" after a call.
-    await set_state("idle")
-
-
-async def _call_hangup_pending():
-    """True if a K2-hold on the device (latched 'call') asked to end the call. Runs
-    between call turns, when the board is free to answer BTNGET. Also drains a stale
-    'k2' barge-in latch so it can't fire a spurious turn after the call ends."""
-    try:
-        btn = json.loads(await asyncio.to_thread(board.command, "BTNGET")).get("btn")
-    except Exception:
-        return False
-    return btn == "call"
-
-
-def _device_hangup_check():
-    """Run on the gemini-ears reader thread the instant the board closes the mic stream
-    (a K2 press/hold ends do_record). If a K2-hold latched a hang-up ('call'), tear the
-    call down immediately — the same flags as the dashboard End-call button — so the
-    listen turn doesn't first wait for Gemini's VAD to commit. Returns True on hang-up.
-
-    The teardown flags are set *synchronously* here (not via a scheduled coroutine) so
-    the call loop is guaranteed to see `_call_active=False` on its very next check; the
-    browser 'call' event is the only piece that needs the loop."""
-    global _call_active
-    try:
-        if json.loads(board.command("BTNGET")).get("btn") == "call":
-            _call_active = False
-            listen_gate.stop()
-            floor.cancel()
-            if MAIN_LOOP is not None:
-                asyncio.run_coroutine_threadsafe(emit("call", active=False), MAIN_LOOP)
-                # a device-side hang-up must clear the dashboard caption + ring too,
-                # not just the call badge — otherwise it lingers on "Listening".
-                asyncio.run_coroutine_threadsafe(set_state("idle"), MAIN_LOOP)
-            return True
-    except Exception:
-        pass
-    return False
-
-
 @app.post("/api/call/start")
 async def api_call_start():
-    await _start_call()
+    await call.start()
     return {"ok": True, "active": True}
 
 
 @app.post("/api/call/end")
 async def api_call_end():
-    await _end_call()
+    await call.end()
     return {"ok": True, "active": False}
 
 
@@ -1235,7 +913,7 @@ async def api_devices():
     # definitely online — and its single TCP connection is busy, so a STATUS probe
     # would just queue behind the stream. Skip it and report online, so a page refresh
     # mid-music still auto-connects instead of falling back to the picker.
-    if floor.streaming or _call_active:
+    if floor.streaming or call.active:
         online = True
     else:
         online = await asyncio.to_thread(board.probe)
@@ -1283,8 +961,8 @@ async def api_connect():
 
 @app.post("/api/disconnect")
 async def api_disconnect():
-    global _call_active
-    _call_active = False
+    if call.active:
+        await call.end()
     active["connected"] = False
     await emit("info", msg="🔌 disconnecting")
     async with floor.claim(sess.SPEECH) as lease:

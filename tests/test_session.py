@@ -205,29 +205,30 @@ class AppWiring(unittest.IsolatedAsyncioTestCase):
         import inspect
 
         from server import app as dashboard
+        from server.brain.turn import TurnRunner
 
-        for name in ("api_say", "api_connect", "api_disconnect",
-                     "api_play_audio", "_respond"):
+        for name in ("api_say", "api_connect", "api_disconnect", "api_play_audio"):
             src = inspect.getsource(getattr(dashboard, name))
             self.assertIn("floor.claim(", src,
                           "%s drives speech without claiming the device floor" % name)
+        self.assertIn("floor.claim(", inspect.getsource(TurnRunner.respond),
+                      "a turn must own the device for its whole duration")
 
     async def test_playback_helpers_take_a_lease(self):
         """So a stop is always scoped, never global."""
         import inspect
 
-        from server import app as dashboard
+        from server.brain.turn import TurnRunner
         from server.music.player import MusicPlayer
 
-        for name in ("_play_with_viz", "_speak", "_speak_streaming",
-                     "_play_pending_speech"):
-            sig = inspect.signature(getattr(dashboard, name))
-            self.assertEqual(list(sig.parameters)[0], "lease",
-                             "%s should take a lease as its first argument" % name)
-        for name in ("_play", "_stream_segment", "_wait_while_paused"):
-            sig = inspect.signature(getattr(MusicPlayer, name))
-            self.assertEqual(list(sig.parameters)[1], "lease",
-                             "MusicPlayer.%s should take a lease" % name)
+        for owner, names in ((TurnRunner, ("play", "speak", "speak_streaming",
+                                           "play_pending")),
+                             (MusicPlayer, ("_play", "_stream_segment",
+                                            "_wait_while_paused"))):
+            for name in names:
+                sig = inspect.signature(getattr(owner, name))
+                self.assertEqual(list(sig.parameters)[1], "lease",
+                                 "%s.%s should take a lease" % (owner.__name__, name))
 
     async def test_no_global_interrupt_flags_remain(self):
         from server import app as dashboard

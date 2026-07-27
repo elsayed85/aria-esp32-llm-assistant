@@ -327,23 +327,24 @@ class SpeakTextValidation(unittest.TestCase):
 class EndCallTool(unittest.TestCase):
 
     def setUp(self):
-        self._active, self._hangup = dashboard._call_active, dashboard._hangup_requested
+        self.call = dashboard.call
+        self._active = self.call._active
+        self._hangup = self.call._hangup_requested
 
     def tearDown(self):
-        dashboard._call_active, dashboard._hangup_requested = self._active, self._hangup
+        self.call._active, self.call._hangup_requested = self._active, self._hangup
 
     def test_no_call_is_harmless(self):
-        dashboard._call_active = False
-        dashboard._hangup_requested = False
+        self.call._active = False
+        self.call._hangup_requested = False
         self.assertIn("no active call", dashboard._tool_end_call({}))
-        self.assertFalse(dashboard._hangup_requested)
+        self.assertFalse(self.call._hangup_requested)
 
     def test_during_a_call_it_requests_a_hangup_after_the_reply(self):
-        dashboard._call_active = True
-        dashboard._hangup_requested = False
-        out = dashboard._tool_end_call({})
-        self.assertIn("goodbye", out)
-        self.assertTrue(dashboard._hangup_requested)
+        self.call._active = True
+        self.call._hangup_requested = False
+        self.assertIn("goodbye", dashboard._tool_end_call({}))
+        self.assertTrue(self.call._hangup_requested)
 
 
 if __name__ == "__main__":

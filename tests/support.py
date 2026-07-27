@@ -38,7 +38,7 @@ class IsolatedApp:
     redirects alert persistence at a temp file. Mix in *before* TestCase.
     """
 
-    _PATCHED = ("gemini_ears", "_call_active", "_hangup_requested")
+    _PATCHED = ()
 
     board_calls = None
 
@@ -64,7 +64,8 @@ class IsolatedApp:
         dashboard.board.probe = lambda *a, **k: False
         dashboard.recorder.record_vad = _no_audio
         dashboard.recorder.record_ptt = _no_audio
-        dashboard.gemini_ears = None            # fall back to the board VAD path above
+        self._saved_ears = dashboard.turns.ears
+        dashboard.turns.ears = None             # fall back to the board VAD path above
         # Point alert persistence at a temp file and start from an empty set, so a test
         # run can neither read nor rewrite the live alerts.json.
         self._saved_alert_path = dashboard.scheduler.path
@@ -72,8 +73,9 @@ class IsolatedApp:
         dashboard.scheduler.pending = {}
         dashboard.scheduler.ringing = {}
         dashboard.scheduler._seq = 0
-        dashboard._call_active = False
-        dashboard._hangup_requested = False
+        dashboard.call._active = False       # no call in progress
+        dashboard.call._hangup_requested = False
+        dashboard.call.swallow_until = 0.0
         dashboard.floor._lease = None        # nothing owns the device
         dashboard.listen_gate.reset()
         dashboard.brain.forget()
@@ -82,6 +84,7 @@ class IsolatedApp:
         dashboard.scheduler.path = self._saved_alert_path
         dashboard.scheduler.pending = {}
         dashboard.scheduler.ringing = {}
+        dashboard.turns.ears = self._saved_ears
         dashboard.board.command = self._saved_cmd
         dashboard.board.probe = self._saved_probe
         dashboard.recorder.record_vad = self._saved_vad
