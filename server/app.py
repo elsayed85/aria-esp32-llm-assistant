@@ -1,183 +1,58 @@
 #!/usr/bin/env python3
-"""Dashboard backend for the ESP32 voice assistant.
+"""The HTTP + WebSocket surface: FastAPI routes over one :class:`~server.aria.Aria`.
 
-FastAPI + WebSocket event bus. The Mac is the single hub: it talks to the board
-(serialized via server.device), runs the AI pipeline (OpenAI STT/TTS + Claude), and
-broadcasts a structured event for every step so the browser shows it all live.
+The Mac is the single hub — it talks to the board, runs the AI pipeline, and broadcasts a
+structured event for every step so the browser can show it live. What Aria *is* lives in
+server/aria.py; this module is only how the outside world reaches it.
 
-Run:  ./.venv/bin/python dashboard.py      (serves http://127.0.0.1:8000)
+Run:  python -m server        (serves http://127.0.0.1:8000)
 """
 import asyncio
 import glob
 import json
-import time
-import anthropic
-import openai
+
 from fastapi import Body, FastAPI, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import HTMLResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 
-from server.device import BoardClient, BoardRecorder, DevicePresence
-from server.config import cfg   # loads .env + config/*.yaml; the single source of truth
-from server.paths import ROOT   # repo root — anchors web/, alerts.json
+from server import session as sess
 from server import states       # the UI state contract (single source of truth)
-from server.bus import EventBus
-from server.states import StateMachine
-from server.buttons import ButtonWatcher
-from server.telemetry import StatusPoller
-from server.tools import (EndCallTool, SpeakTextTool, ToolRegistry, WebSearchTool,
-                          alert_tools, clamp_int, device_tools, info_tools, music_tools)
+from server.aria import Aria
 from server.audio.convert import to_board_wav
 from server.audio.scratch import discard, safe_ext, scratch
-from server.audio.stt import Transcriber
-from server.audio.tts import Speech
-from server.music.library import MusicLibrary
-from server.music.player import MusicPlayer
-from server.alerts import AlertScheduler
-from server.brain import Brain
-from server.brain.call import CallSession
-from server.brain.turn import TurnRunner
-from server import session as sess
-from server.session import DeviceFloor, ListenGate
-
-try:
-    from server import gemini_tts     # Gemini multilingual TTS for the speak_text tool
-except Exception as _gt:
-    gemini_tts = None
-    print("gemini_tts unavailable:", _gt)
-
-try:
-    from server import gemini_ears     # Gemini Live speech-VAD + transcription (call mode "ears")
-except Exception as _ge:
-    gemini_ears = None
-    print("gemini_ears unavailable, using energy VAD:", _ge)
+from server.config import cfg   # loads .env + config/*.yaml; the single source of truth
+from server.paths import ROOT   # repo root — anchors web/
+from server.tools import clamp_int
 
 app = FastAPI()
 # Static dashboard assets (CSS + JS modules). The HTML itself is served by index()
 # so it can inject the state contract per request.
 app.mount("/assets", StaticFiles(directory=str(ROOT / "web" / "assets")), name="assets")
-# Explicit timeouts + a single retry so a bad/absent uplink fails in seconds with a
-# spoken message, instead of the SDK's default multi-retry backoff hanging ~60s silently.
-oai = openai.OpenAI(timeout=30.0, max_retries=1)
-claude = anthropic.Anthropic(timeout=20.0, max_retries=1)
 
-# Verbose per-turn timing/trace, off unless ARIA_DEBUG is set (was always-on prints).
-DEBUG = cfg.server.debug
-
-
-def _dbg(msg):
-    if DEBUG:
-        print(msg)
-
-
-VOICE = cfg.server.models.tts_voice
-MODEL = cfg.server.models.llm
-MAX_TOKENS = cfg.server.models.llm_max_tokens
-TOOL_ROUNDS = cfg.server.models.tool_rounds
-STT_MODEL = cfg.server.models.stt
-STT_LANGUAGE = cfg.server.models.stt_language
-TTS_MODEL = cfg.server.models.tts
-SYSTEM = cfg.system_prompt          # prompts/system.txt (home identity templated in)
-DEFAULT_DELIVERY = cfg.server.voice.default_delivery
-HOME_TZ = cfg.server.home.tz        # the one home identity (config/server.yaml)
+# The one assistant this server serves. Everything below reads its services off `aria`;
+# the short names are module-level shorthand for exactly that (Step 10c moves the routes
+# into server/api/ and they go with them).
+aria = Aria(cfg)
+bus, state, floor, listen_gate = aria.bus, aria.states, aria.floor, aria.listen_gate
+board, recorder, presence = aria.board, aria.recorder, aria.presence
+library, player, scheduler = aria.library, aria.player, aria.scheduler
+tools, brain, turns, call = aria.tools, aria.brain, aria.turns, aria.call
+poller, buttons = aria.poller, aria.buttons
+emit = bus.emit                              # await emit(type, **data) -> every dashboard
+set_state = state.set                        # await this from the event loop
 CONNECT_LINE = cfg.server.voice.connect_line
 DISCONNECT_LINE = cfg.server.voice.disconnect_line
-
-# ---------------------------------------------------------------------------
-# Services, built in dependency order. Each owns its own state; nothing here
-# reaches into another's internals. (Step 10 moves this block into an Aria
-# container so it can be constructed more than once, e.g. per test.)
-# ---------------------------------------------------------------------------
-bus = EventBus()              # fan-out to the connected dashboards
-# Logical UI state + its whole contract (names, colours, captions, board-forward,
-# auto-revert, watchdog limits) live in server/states.py — the single source of truth
-# shared with the browser (window.__STATES__) and the firmware.
-state = StateMachine()
-set_state = state.set                        # await this from the event loop
-set_state_threadsafe = state.set_threadsafe  # call this from a worker thread
-# Device ownership + the two stop signals (server/session.py). `floor` serialises every
-# activity that drives the half-duplex board and makes a stop SCOPED (silencing a timer
-# no longer kills unrelated music); `listen_gate` ends the current listening turn.
-floor = DeviceFloor()
-listen_gate = ListenGate()
-
-board = BoardClient(cfg.device.board_ip, cfg.device.board_port, cfg.device.fs)
-recorder = BoardRecorder(board)
-# Whether a session has adopted a board and whether it last answered — the question every
-# tool asks before it promises the user anything (server/device/presence.py).
-presence = DevicePresence(board)
-# Optional deps degrade inside these: `library.can_download` reflects yt-dlp,
-# `library.tags.available` reflects mutagen.
-stt = Transcriber(oai, STT_MODEL, STT_LANGUAGE)
-speech = Speech(oai, TTS_MODEL, VOICE, DEFAULT_DELIVERY)
-library = MusicLibrary()
-# `in_call` is injected because call state belongs to the call loop, not the player: it
-# must not resume into a live call between that call's turns.
-player = MusicPlayer(board, library, bus, state, floor, in_call=lambda: call.active)
-# The tools Claude may call. The keyless info tools and web_search need nothing from here;
-# the device/music/scheduler/speech tools are added at the bottom of this file, where the
-# board and event-loop state their handlers use lives.
-tools = ToolRegistry(*info_tools(),
-                     WebSearchTool(city=cfg.server.home.city,
-                                   region=cfg.server.home.region_name,
-                                   country=cfg.server.home.country,
-                                   tz=cfg.server.home.tz,
-                                   max_uses=cfg.server.timing.web_search_max_uses),
-                     debug=_dbg)
-brain = Brain(claude, tools, state, MODEL, MAX_TOKENS, TOOL_ROUNDS,
-              SYSTEM, DEFAULT_DELIVERY, tz=HOME_TZ, city=cfg.server.home.city,
-              max_turns=cfg.server.models.history_turns, debug=_dbg)
-turns = TurnRunner(brain, speech, stt, recorder, board, bus, state, floor, listen_gate,
-                   player, ears=gemini_ears, in_call=lambda: call.active, debug=_dbg)
-call = CallSession(turns, board, bus, state, floor, listen_gate,
-                   max_empties=cfg.server.timing.call_max_empties,
-                   btn_swallow=cfg.server.timing.btn_swallow)
-# Timers/alarms/reminders. `speak` is injected so the scheduler doesn't own TTS; alerts
-# persist to alerts.json so a restart doesn't silently drop a pending timer.
-scheduler = AlertScheduler(bus, state, board, floor, speak=turns.speak,
-                           path=ROOT / "alerts.json",
-                           pings=cfg.server.timing.alert_pings,
-                           gap=cfg.server.timing.alert_gap,
-                           tz=cfg.server.home.tz)
-
-
-emit = bus.emit               # await emit(type, **data) -> every connected dashboard
-# The two background loops: telemetry out to the browsers, button presses in from the board.
-# Both own their own cadence and state; the app only starts them.
-poller = StatusPoller(board, bus, state, presence, floor, call,
-                      period=cfg.server.timing.status_poll,
-                      rtc_every=cfg.server.timing.rtc_every)
-buttons = ButtonWatcher(board, bus, state, floor, call, scheduler, turns, brain)
-
-
-# ---------- the tools Claude can call ----------
-# One class per tool in server/tools/, each constructed with exactly the collaborators it
-# needs. This block used to be ~250 lines of handlers plus a table of schemas that lived in
-# a different file again.
-tools.add(*music_tools(library, player, presence),
-          *device_tools(presence, bus),
-          *alert_tools(scheduler, tz=HOME_TZ),
-          # `tts` is None when the Gemini SDK/key is missing, which the tool reports as
-          # unavailable rather than being offered and then apologising.
-          SpeakTextTool(gemini_tts, presence, floor, player, turns),
-          EndCallTool(call))
 
 
 # ---------- routes ----------
 @app.on_event("startup")
 async def _startup():
-    """Bind everything that needs the running loop, then start the two background loops.
+    await aria.start()
 
-    Worker threads (tool handlers, the LLM thread) publish events and arm alerts by
-    marshalling onto this loop, so it has to be captured once it exists — not at import.
-    """
-    loop = asyncio.get_running_loop()
-    bus.bind(loop)                                 # let worker threads publish events
-    state.configure(bus, loop, presence.command)   # wire transitions to the bus + board
-    scheduler.bind(loop)                 # worker threads can arm alerts from tools
-    scheduler.load()                     # re-arm alerts that outlived a restart
-    asyncio.create_task(poller.run())
-    asyncio.create_task(buttons.run())
+
+@app.on_event("shutdown")
+async def _shutdown():
+    await aria.stop()
 
 
 @app.get("/")
