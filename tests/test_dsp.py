@@ -77,6 +77,45 @@ class WavLevels(unittest.TestCase):
         self.assertNotEqual(plain, punch)
 
 
+class WavPcm(unittest.TestCase):
+    """`wav_pcm` walks the chunk list rather than assuming a 44-byte header, because
+    afconvert emits extra chunks and a blind header-skip would prepend garbage."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self.tmp.name)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_round_trips_the_samples(self):
+        pcm = _sine(secs=0.25)
+        self.assertEqual(dsp.wav_pcm(_write_wav(self.dir / "a.wav", pcm)), pcm)
+
+    def test_finds_data_after_an_extra_chunk(self):
+        """A LIST chunk before data must be skipped, not read as audio."""
+        pcm = _sine(secs=0.1)
+        src = Path(_write_wav(self.dir / "b.wav", pcm))
+        raw = src.read_bytes()
+        head, data = raw[:12], raw[12:]
+        extra = b"LIST" + struct.pack("<I", 4) + b"INFO"
+        patched = self.dir / "c.wav"
+        patched.write_bytes(head + extra + data)
+        self.assertEqual(dsp.wav_pcm(str(patched)), pcm)
+
+    def test_rejects_a_non_wav_file(self):
+        p = self.dir / "not.wav"
+        p.write_bytes(b"this is not a RIFF file at all")
+        with self.assertRaises(ValueError):
+            dsp.wav_pcm(str(p))
+
+    def test_rejects_a_wav_with_no_data_chunk(self):
+        p = self.dir / "hdr.wav"
+        p.write_bytes(b"RIFF" + struct.pack("<I", 4) + b"WAVE")
+        with self.assertRaises(ValueError):
+            dsp.wav_pcm(str(p))
+
+
 class NormalizePcm(unittest.TestCase):
     """`normalize_pcm` — evens out track-to-track loudness without clipping."""
 

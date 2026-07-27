@@ -19,7 +19,7 @@ class IsolatedApp:
     """
 
     _PATCHED = ("_ALERTS_FILE", "_alerts", "_alert_seq", "_ringing", "_alert_ringing",
-                "gemini_ears", "_probe", "_call_active", "_dispatching", "_interrupt",
+                "gemini_ears", "_call_active", "_dispatching", "_interrupt",
                 "_stop_listen", "_hangup_requested")
 
     board_calls = None
@@ -28,9 +28,10 @@ class IsolatedApp:
         super().setUp()
         self._tmpdir = tempfile.TemporaryDirectory()
         self._saved = {n: getattr(dashboard, n) for n in self._PATCHED}
-        self._saved_cmd = dashboard.boardctl.cmd
-        self._saved_vad = dashboard.boardctl.rec_wav_vad
-        self._saved_ptt = dashboard.boardctl.rec_ptt
+        self._saved_cmd = dashboard.board.command
+        self._saved_probe = dashboard.board.probe
+        self._saved_vad = dashboard.recorder.record_vad
+        self._saved_ptt = dashboard.recorder.record_ptt
         self._saved_history = list(dashboard.history)
         self.board_calls = []
 
@@ -41,11 +42,11 @@ class IsolatedApp:
         def _no_audio(*a, **k):
             return {"heard": False, "dur": 0.0}
 
-        dashboard.boardctl.cmd = _dead_board
-        dashboard.boardctl.rec_wav_vad = _no_audio
-        dashboard.boardctl.rec_ptt = _no_audio
+        dashboard.board.command = _dead_board
+        dashboard.board.probe = lambda *a, **k: False
+        dashboard.recorder.record_vad = _no_audio
+        dashboard.recorder.record_ptt = _no_audio
         dashboard.gemini_ears = None            # fall back to the board VAD path above
-        dashboard._probe = lambda *a, **k: False
         dashboard._ALERTS_FILE = Path(self._tmpdir.name) / "alerts.json"
         dashboard._alerts = {}
         dashboard._alert_seq = 0
@@ -59,9 +60,10 @@ class IsolatedApp:
         dashboard.history.clear()
 
     def tearDown(self):
-        dashboard.boardctl.cmd = self._saved_cmd
-        dashboard.boardctl.rec_wav_vad = self._saved_vad
-        dashboard.boardctl.rec_ptt = self._saved_ptt
+        dashboard.board.command = self._saved_cmd
+        dashboard.board.probe = self._saved_probe
+        dashboard.recorder.record_vad = self._saved_vad
+        dashboard.recorder.record_ptt = self._saved_ptt
         for n, v in self._saved.items():
             setattr(dashboard, n, v)
         dashboard.history.clear()

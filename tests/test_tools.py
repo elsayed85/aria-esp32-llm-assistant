@@ -127,15 +127,15 @@ class _NoBoard(unittest.TestCase):
     """Base for handlers that talk to the board: make every board call fail."""
 
     def setUp(self):
-        self._cmd = dashboard.boardctl.cmd
+        self._cmd = dashboard.board.command
 
         def _dead(*_a, **_k):
             raise ConnectionError("stubbed: no board in tests")
 
-        dashboard.boardctl.cmd = _dead
+        dashboard.board.command = _dead
 
     def tearDown(self):
-        dashboard.boardctl.cmd = self._cmd
+        dashboard.board.command = self._cmd
 
 
 class DeviceToolsOffline(_NoBoard):
@@ -226,12 +226,12 @@ class DeviceReachability(unittest.TestCase):
 
     def setUp(self):
         self._active = dict(dashboard.active)
-        self._cmd = dashboard.boardctl.cmd
+        self._cmd = dashboard.board.command
 
     def tearDown(self):
         dashboard.active.clear()
         dashboard.active.update(self._active)
-        dashboard.boardctl.cmd = self._cmd
+        dashboard.board.command = self._cmd
 
     def test_no_session_means_unavailable(self):
         dashboard.active.update(connected=False, online=True)
@@ -256,13 +256,13 @@ class DeviceReachability(unittest.TestCase):
         def _dead(*_a, **_k):
             raise ConnectionError("gone")
 
-        dashboard.boardctl.cmd = _dead
+        dashboard.board.command = _dead
         self.assertIsNone(dashboard._board_cmd("STATUS"))
         self.assertIs(dashboard.active["online"], False)
 
     def test_board_cmd_records_success(self):
         dashboard.active.update(connected=True, online=False)
-        dashboard.boardctl.cmd = lambda *_a, **_k: "OK"
+        dashboard.board.command = lambda *_a, **_k: "OK"
         self.assertEqual(dashboard._board_cmd("STATUS"), "OK")
         self.assertIs(dashboard.active["online"], True)
 
@@ -282,7 +282,7 @@ class DeviceReachability(unittest.TestCase):
         def _dead(*_a, **_k):
             raise ConnectionError("gone")
 
-        dashboard.boardctl.cmd = _dead
+        dashboard.board.command = _dead
         dashboard._tool_set_volume({"level": 50})          # discovers the board is gone
         self.assertEqual(dashboard._tool_play_music({"track": "x"}),
                          "The device isn't connected right now, so I can't play it.")

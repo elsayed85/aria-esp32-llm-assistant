@@ -122,14 +122,14 @@ class Devices(ApiBase):
         self.assertIn("active", d)
 
     def test_select_points_control_at_a_board_and_marks_it_connected(self):
-        orig = (dashboard.boardctl.HOST, dashboard.boardctl.PORT)
+        orig = dashboard.board.target
         try:
             r = self.client.post("/api/select", json={"ip": "10.0.0.9", "port": 9999})
             self.assertEqual(r.json(), {"ok": True, "ip": "10.0.0.9", "port": 9999})
-            self.assertEqual(dashboard.boardctl.HOST, "10.0.0.9")
+            self.assertEqual(dashboard.board.host, "10.0.0.9")
             self.assertTrue(dashboard.active["connected"])
         finally:
-            dashboard.boardctl.set_target(*orig)
+            dashboard.board.set_target(*orig)
 
     def test_streaming_board_is_reported_online_without_probing(self):
         """A probe would time out and could disrupt playback, so it's skipped."""

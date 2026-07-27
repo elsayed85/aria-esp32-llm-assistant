@@ -295,10 +295,10 @@ class RingLifecycle(AlertsBase):
     async def asyncSetUp(self):
         await super().asyncSetUp()
         self.tones, self.spoken, self.events = [], [], []
-        self._orig_cmd = dashboard.boardctl.cmd
+        self._orig_cmd = dashboard.board.command
         self._orig_speak = dashboard._speak
         self._orig_emit = dashboard.emit
-        dashboard.boardctl.cmd = lambda line, *a, **k: self.tones.append(line) or "OK"
+        dashboard.board.command = lambda line, *a, **k: self.tones.append(line) or "OK"
 
         async def _speak(text, delivery=None):
             self.spoken.append(text)
@@ -312,7 +312,7 @@ class RingLifecycle(AlertsBase):
         dashboard.ALERT_GAP = 0
 
     async def asyncTearDown(self):
-        dashboard.boardctl.cmd = self._orig_cmd
+        dashboard.board.command = self._orig_cmd
         dashboard._speak = self._orig_speak
         dashboard.emit = self._orig_emit
         await super().asyncTearDown()
@@ -351,7 +351,7 @@ class RingLifecycle(AlertsBase):
         def boom(*_a, **_k):
             raise ConnectionError("board gone")
 
-        dashboard.boardctl.cmd = boom
+        dashboard.board.command = boom
         dashboard._alerts[1] = {"id": 1, "fire_at": time.time(), "label": "x"}
         await dashboard._run_alert(1, 0)
         self.assertEqual(dashboard._ringing, {})

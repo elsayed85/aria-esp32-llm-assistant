@@ -5,6 +5,7 @@ between calls, and being dependency-free is what makes them cheap to test.
 """
 import audioop
 import re
+import struct
 import wave
 
 # Loudness the music normaliser aims for, and the bounds it may not exceed. The cap stops
@@ -15,6 +16,26 @@ MIN_GAIN, MAX_GAIN = 0.7, 4.0
 
 _SENTENCE_END = re.compile(r"(?<=[.!?…])\s+")
 MIN_CHUNK_CHARS = 40        # below this, a chunk is glued onto the previous one
+
+
+def wav_pcm(path):
+    """Raw PCM bytes out of a WAV file's data chunk.
+
+    Walks the chunk list rather than assuming a 44-byte header, because afconvert emits
+    extra chunks (and a plain header-skip would prepend garbage to the audio).
+    """
+    with open(path, "rb") as f:
+        hdr = f.read(12)
+        if hdr[0:4] != b"RIFF" or hdr[8:12] != b"WAVE":
+            raise ValueError("not a WAV file: %s" % path)
+        while True:
+            ch = f.read(8)
+            if len(ch) < 8:
+                raise ValueError("no data chunk in %s" % path)
+            cid, csize = ch[0:4], struct.unpack("<I", ch[4:8])[0]
+            if cid == b"data":
+                return f.read(csize)
+            f.seek(csize + (csize & 1), 1)      # chunks are word-aligned
 
 
 def wav_levels(path, fps=30, punch=False):
@@ -90,5 +111,5 @@ def split_sentences(text):
     return chunks or ([text] if text else [])
 
 
-__all__ = ["wav_levels", "normalize_pcm", "split_sentences",
+__all__ = ["wav_pcm", "wav_levels", "normalize_pcm", "split_sentences",
            "TARGET_RMS", "MIN_GAIN", "MAX_GAIN", "MIN_CHUNK_CHARS"]

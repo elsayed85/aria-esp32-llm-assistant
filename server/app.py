@@ -2,7 +2,7 @@
 """Dashboard backend for the ESP32 voice assistant.
 
 FastAPI + WebSocket event bus. The Mac is the single hub: it talks to the board
-(serialized via boardctl), runs the AI pipeline (OpenAI STT/TTS + Claude), and
+(serialized via server.device), runs the AI pipeline (OpenAI STT/TTS + Claude), and
 broadcasts a structured event for every step so the browser shows it all live.
 
 Run:  ./.venv/bin/python dashboard.py      (serves http://127.0.0.1:8000)
@@ -22,7 +22,7 @@ from fastapi import Body, FastAPI, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import HTMLResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 
-from server import boardctl
+from server.device import BoardClient, BoardRecorder
 from server.config import cfg   # loads .env + config/*.yaml; the single source of truth
 from server.paths import ROOT   # repo root — anchors web/, alerts.json
 from server import states       # the UI state contract (single source of truth)
@@ -30,7 +30,7 @@ from server.bus import EventBus
 from server.states import StateMachine
 from server import tools as tool_registry   # one tool registry + dispatcher
 from server.tools import Tool
-from server.audio.dsp import normalize_pcm, wav_levels
+from server.audio.dsp import normalize_pcm, wav_levels, wav_pcm
 from server.audio.scratch import discard, safe_ext, scratch
 from server.audio.stt import Transcriber
 from server.audio.tts import Speech
@@ -86,6 +86,8 @@ DISCONNECT_LINE = cfg.server.voice.disconnect_line
 # collaborators the pipeline calls into (the Aria container takes over building them in
 # the final step). Optional deps degrade inside them: `library.can_download` reflects
 # yt-dlp, `library.tags.available` reflects mutagen.
+board = BoardClient(cfg.device.board_ip, cfg.device.board_port, cfg.device.fs)
+recorder = BoardRecorder(board)
 stt = Transcriber(oai, STT_MODEL, STT_LANGUAGE)
 speech = Speech(oai, TTS_MODEL, VOICE, DEFAULT_DELIVERY)
 library = MusicLibrary()
@@ -109,7 +111,7 @@ set_state_threadsafe = state.set_threadsafe  # call this from a worker thread
 # must not keep being reported as available (it used to: "connected" was set True and
 # never cleared, so the music/speech tools happily promised playback to a dead board).
 # None = not yet known; treated optimistically so the first command is never refused.
-active = {"ip": boardctl.HOST, "port": boardctl.PORT, "connected": False, "online": None}
+active = {"ip": board.host, "port": board.port, "connected": False, "online": None}
 
 
 def _device_available():
@@ -163,19 +165,6 @@ def _get_lock():
     return _lock
 
 
-def _probe(ip, port, t=3.0, tries=2):
-    # weak-signal boards on a WiFi extender can miss the first TCP connect
-    # (ARP warmup), so retry once before declaring the device offline.
-    for _ in range(tries):
-        try:
-            s = socket.create_connection((ip, int(port)), timeout=t)
-            s.sendall(b"STATUS\n"); s.recv(64); s.close()
-            return True
-        except Exception:
-            time.sleep(0.2)
-    return False
-
-
 emit = bus.emit               # await emit(type, **data) -> every connected dashboard
 
 
@@ -191,7 +180,7 @@ RTC_EVERY = cfg.server.timing.rtc_every       # refresh the on-board clock every
 async def _emit_status():
     """Query the board once and broadcast a parsed telemetry snapshot."""
     try:
-        raw = await asyncio.to_thread(boardctl.cmd, "STATUS")
+        raw = await asyncio.to_thread(board.command, "STATUS")
         data = json.loads(raw)
         data["connected"] = True
     except Exception:
@@ -209,7 +198,7 @@ async def _emit_status():
 
 async def _emit_rtc():
     try:
-        rtc = json.loads(await asyncio.to_thread(boardctl.cmd, "RTC"))
+        rtc = json.loads(await asyncio.to_thread(board.command, "RTC"))
     except Exception:
         return
     last_rtc.clear()
@@ -400,7 +389,7 @@ def _board_cmd(line):
     Records what we just learned about reachability in `active["online"]`, so the tools
     have a truthful answer to "is the device there?" without a separate probe."""
     try:
-        resp = boardctl.cmd(line)
+        resp = board.command(line)
     except Exception:
         active["online"] = False
         return None
@@ -572,7 +561,7 @@ async def _run_alert(aid, delay):
                 await set_state("speaking")
                 try:
                     for hz, ms in [(880, 170), (1175, 230)]:      # soft, friendly two-note chime
-                        await asyncio.to_thread(boardctl.cmd, "TONE %d %d" % (hz, ms))
+                        await asyncio.to_thread(board.command, "TONE %d %d" % (hz, ms))
                     if i == 0:                                    # announce once, calmly
                         await _speak(label, "warm and gentle, not urgent")
                 except Exception as e:
@@ -812,7 +801,7 @@ async def _play_with_viz(wav, fps=30, punch=False):
     the board (which then drains its buffer and falls silent) — for hang-up.
     punch=True uses a beat-emphasis envelope (music); default is speech."""
     levels = await asyncio.to_thread(wav_levels, wav, fps, punch)
-    play_task = asyncio.create_task(asyncio.to_thread(boardctl.play_wav, wav, lambda: _interrupt))
+    play_task = asyncio.create_task(asyncio.to_thread(board.play_wav, wav, lambda: _interrupt))
     dt = 1.0 / fps
     for lv in levels:
         if _interrupt:
@@ -966,7 +955,7 @@ async def _play_track(pcm, levels):
     while _music_offset < len(pcm):
         box = {"off": _music_offset, "stop": False}
         play_task = asyncio.create_task(asyncio.to_thread(
-            boardctl.stream_pcm, pcm, _music_offset,
+            board.stream_pcm, pcm, _music_offset,
             lambda: box["stop"], lambda i: box.__setitem__("off", i)))
         last_prog = 0.0
         while not play_task.done():
@@ -1049,7 +1038,7 @@ async def _music_player():
                 await asyncio.to_thread(subprocess.run,
                     ["afconvert", "-f", "WAVE", "-d", "LEI16@16000", "-c", "1", path, wav],
                     check=True)
-                pcm = await asyncio.to_thread(boardctl._wav_pcm, wav)
+                pcm = await asyncio.to_thread(wav_pcm, wav)
                 pcm = await asyncio.to_thread(normalize_pcm, pcm)   # even out volume between tracks
                 levels = await asyncio.to_thread(wav_levels, wav, 30, True)
             except Exception as e:
@@ -1221,7 +1210,7 @@ async def board_read(what):
         # ~20s and time out — say so, so the UI shows "busy" instead of a fake failure.
         return JSONResponse({"busy": True, "error": "device is playing — telemetry paused"}, status_code=503)
     try:
-        raw = await asyncio.to_thread(boardctl.cmd, op)
+        raw = await asyncio.to_thread(board.command, op)
         await emit("board", op=op, data=raw)
         try:
             return JSONResponse(json.loads(raw))
@@ -1248,7 +1237,7 @@ async def _board_write(op, line, echo):
                                       "(K1/K3 adjust volume on the device)"},
                             status_code=503)
     try:
-        await asyncio.to_thread(boardctl.cmd, line)
+        await asyncio.to_thread(board.command, line)
     except Exception as e:
         await emit("error", msg="%s: %s" % (op, e))
         return JSONResponse({"ok": False, "error": str(e)}, status_code=502)
@@ -1325,7 +1314,7 @@ async def _listen_once():
     # In a call, pass the device hang-up fast-path and suppress the per-turn 'go' beep.
     if gemini_ears is not None:
         try:
-            text = await gemini_ears.listen(loop, on_level=on_level, should_stop=should_stop,
+            text = await gemini_ears.listen(board, loop, on_level=on_level, should_stop=should_stop,
                                             max_secs=15, silence_ms=700,
                                             hangup_check=(_device_hangup_check if in_call else None),
                                             beep=not in_call)
@@ -1340,7 +1329,7 @@ async def _listen_once():
     # Fallback: on-board energy VAD + OpenAI Whisper.
     wav = scratch("rec_vad")
     try:
-        res = await asyncio.to_thread(boardctl.rec_wav_vad, wav, 15, SILENCE_MS, 6000,
+        res = await asyncio.to_thread(recorder.record_vad, wav, 15, SILENCE_MS, 6000,
                                       on_level, should_stop, not in_call)
         await emit("level", v=0)
         if not res.get("heard"):
@@ -1419,7 +1408,7 @@ async def _call_loop():
     await set_state("idle")
     await emit("call", active=False)
     try:
-        await asyncio.to_thread(boardctl.cmd, "TONE 520 120")   # audible hang-up confirmation
+        await asyncio.to_thread(board.command, "TONE 520 120")   # audible hang-up confirmation
     except Exception:
         pass
     await emit("info", msg="📞 call ended")
@@ -1449,7 +1438,7 @@ async def _listen_fast():
 
     wav = scratch("rec_ptt")
     try:
-        res = await asyncio.to_thread(boardctl.rec_ptt, wav, 15, 1200, on_level, lambda: _stop_listen)
+        res = await asyncio.to_thread(recorder.record_ptt, wav, 15, 1200, on_level, lambda: _stop_listen)
         await emit("level", v=0)
         if res.get("dur", 0) < 0.4:                # essentially nothing captured
             return ""
@@ -1466,7 +1455,7 @@ async def _button_converse():
     try:
         text = await _listen_fast()   # beep cue -> capture from t0 -> normalize -> Whisper (fast)
         if not text:
-            await asyncio.to_thread(boardctl.cmd, "TONE 300 150")   # audible 'didn't catch'
+            await asyncio.to_thread(board.command, "TONE 300 150")   # audible 'didn't catch'
             await set_state("error")                                # red blink (auto-reverts to idle)
             await emit("you", text="(didn't catch that — press again)")
             await asyncio.sleep(1.7)         # let the board's error blink play (auto-reverts ~1.6s)
@@ -1486,7 +1475,7 @@ async def _button_reset():
     confirming tone + green success ring."""
     history.clear()
     try:
-        await asyncio.to_thread(boardctl.cmd, "TONE 660 100")
+        await asyncio.to_thread(board.command, "TONE 660 100")
     except Exception:
         pass
     await set_state("success")     # green swell confirmation
@@ -1504,7 +1493,7 @@ async def _button_loop():
     global _swallow_press_until
     await asyncio.sleep(2.0)
     try:                                              # drain any button latched on the board
-        await asyncio.to_thread(boardctl.cmd, "BTNGET")   # BEFORE we start acting on presses,
+        await asyncio.to_thread(board.command, "BTNGET")   # BEFORE we start acting on presses,
     except Exception:                                 # so a latch left over from before a server
         pass                                          # restart doesn't fire a spurious turn on boot
     fast_until = 0.0
@@ -1514,7 +1503,7 @@ async def _button_loop():
             fast_until = time.time() + 10      # activity now -> poll snappily once it frees up
             continue                           # half-duplex: don't poll mid-turn
         try:
-            data = json.loads(await asyncio.to_thread(boardctl.cmd, "BTNGET"))
+            data = json.loads(await asyncio.to_thread(board.command, "BTNGET"))
         except Exception:
             continue
         btn = data.get("btn")
@@ -1581,7 +1570,7 @@ async def _call_hangup_pending():
     between call turns, when the board is free to answer BTNGET. Also drains a stale
     'k2' barge-in latch so it can't fire a spurious turn after the call ends."""
     try:
-        btn = json.loads(await asyncio.to_thread(boardctl.cmd, "BTNGET")).get("btn")
+        btn = json.loads(await asyncio.to_thread(board.command, "BTNGET")).get("btn")
     except Exception:
         return False
     return btn == "call"
@@ -1598,7 +1587,7 @@ def _device_hangup_check():
     browser 'call' event is the only piece that needs the loop."""
     global _call_active, _stop_listen, _interrupt
     try:
-        if json.loads(boardctl.cmd("BTNGET")).get("btn") == "call":
+        if json.loads(board.command("BTNGET")).get("btn") == "call":
             _call_active = False
             _stop_listen = True
             _interrupt = True
@@ -1665,9 +1654,9 @@ def _ensure_connected():
     be unreachable, the player degrades gracefully (emits an error, drains the queue)
     instead of the endpoint hard-failing with a confusing 'device not connected'."""
     if not active.get("connected"):
-        active["ip"] = active.get("ip") or boardctl.HOST
-        active["port"] = active.get("port") or boardctl.PORT
-        boardctl.set_target(active["ip"], active["port"])
+        active["ip"] = active.get("ip") or board.host
+        active["port"] = active.get("port") or board.port
+        board.set_target(active["ip"], active["port"])
         active["connected"] = True
 
 
@@ -1730,16 +1719,15 @@ async def api_devices():
     """List selectable devices: the known WiFi board (default) + any ESP32
     attached over USB. The WiFi board is what the dashboard actually controls."""
     devs = []
-    ip, port = boardctl.HOST, boardctl.PORT
+    ip, port = board.host, board.port
     # If we're already streaming to the board (music/speech) or in a call, it's
     # definitely online — and its single TCP connection is busy, so a STATUS probe
-    # would just time out (~6s) and could disrupt playback. Skip it and report
-    # online, so a page refresh mid-music still auto-connects in v2 instead of
-    # falling back to the picker (probe only when the board is actually idle).
+    # would just queue behind the stream. Skip it and report online, so a page refresh
+    # mid-music still auto-connects instead of falling back to the picker.
     if _dispatching or _call_active:
         online = True
     else:
-        online = await asyncio.to_thread(_probe, ip, port)
+        online = await asyncio.to_thread(board.probe)
     if ip == active.get("ip"):
         active["online"] = online        # the picker's probe is a reachability answer too
     devs.append({"id": "wifi:%s" % ip, "name": "ESP32-S3 Audio Board", "kind": "wifi",
@@ -1756,7 +1744,7 @@ async def api_devices():
 async def api_select(ip: str = Body(...), port: int = Body(8888)):
     # No probe here — the picker already checked reachability, and probing again
     # (up to a few seconds) is what made connect feel slow.
-    boardctl.set_target(ip, int(port))
+    board.set_target(ip, int(port))
     active["ip"], active["port"] = ip, int(port)
     # Selecting a (verified-online) device marks it functionally connected, so tools
     # like play_music work even when the one-time spoken greeting is skipped (e.g. a
@@ -1775,7 +1763,7 @@ async def api_connect():
     await emit("info", msg="🔌 connected")
     await set_state("speaking")
     try:
-        await asyncio.to_thread(boardctl.cmd, "TONE 880 130")    # quick chime
+        await asyncio.to_thread(board.command, "TONE 880 130")    # quick chime
         await _speak(CONNECT_LINE, "bright and welcoming")
     except Exception as e:
         await emit("error", msg="connect: %s" % e)
@@ -1793,7 +1781,7 @@ async def api_disconnect():
     await set_state("speaking")
     try:
         await _speak(DISCONNECT_LINE, "soft and calm")
-        await asyncio.to_thread(boardctl.cmd, "TONE 523 150")    # falling chime
+        await asyncio.to_thread(board.command, "TONE 523 150")    # falling chime
     except Exception as e:
         await emit("error", msg="disconnect: %s" % e)
     await set_state("idle")

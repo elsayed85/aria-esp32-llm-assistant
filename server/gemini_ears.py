@@ -22,7 +22,6 @@ import wave
 from google import genai
 from google.genai import types
 
-from server import boardctl
 
 MODEL = os.environ.get("GEMINI_LIVE_MODEL", "gemini-3.1-flash-live-preview")
 _client = None
@@ -121,8 +120,8 @@ async def _run(chunks, should_stop=None, max_secs=20, silence_ms=700, hangup_eve
     return "".join(transcript).strip()
 
 
-async def listen(loop, on_level=None, should_stop=None, max_secs=15, silence_ms=700,
-                 hangup_check=None, beep=True):
+async def listen(board, loop, on_level=None, should_stop=None, max_secs=15,
+                 silence_ms=700, hangup_check=None, beep=True):
     """Listen on the board mic via Gemini Live; return the transcript ('' if none).
 
     The board REC + buffering starts IMMEDIATELY (before the Gemini session finishes
@@ -141,8 +140,7 @@ async def listen(loop, on_level=None, should_stop=None, max_secs=15, silence_ms=
     def reader():
         carry = b""
         try:
-            with boardctl._LOCK:                       # own the board for the turn
-                s = boardctl._conn()
+            with board.session() as s:                 # owns the board lock for the turn
                 s.sendall(("REC %d %d\n" % (max_secs, 1 if beep else 0)).encode())
                 while not stop.is_set():
                     try:
@@ -164,10 +162,6 @@ async def listen(loop, on_level=None, should_stop=None, max_secs=15, silence_ms=
                         except Exception:
                             pass
                     loop.call_soon_threadsafe(q.put_nowait, mono)
-                try:
-                    s.close()
-                except Exception:
-                    pass
             # Board freed the socket. If a K2-hold latched a hang-up, signal it so the
             # turn ends now (don't wait for Gemini to commit end-of-speech over the net).
             if hangup_check is not None:
