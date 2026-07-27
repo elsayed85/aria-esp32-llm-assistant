@@ -5,10 +5,30 @@ starts the telemetry + button loops. Without isolation a test run would reach fo
 real board over the network and **rewrite the live `alerts.json`**. `IsolatedApp` stubs
 both so tests stay offline and side-effect free.
 """
+import contextlib
 import tempfile
 from pathlib import Path
 
 from server import app as dashboard
+from server import session as sess
+
+
+@contextlib.contextmanager
+def board_streaming(activity=sess.MUSIC):
+    """Simulate an activity holding the device floor mid-playback.
+
+    This is what the telemetry poller, the button watcher and the "device is busy"
+    responses actually check. Installs the lease directly rather than going through the
+    async `floor.claim()`, so synchronous tests (TestClient) can use it.
+    """
+    lease = sess.Lease(activity)
+    previous = dashboard.floor._lease
+    dashboard.floor._lease = lease
+    with lease.streaming():
+        try:
+            yield lease
+        finally:
+            dashboard.floor._lease = previous
 
 
 class IsolatedApp:
@@ -19,8 +39,7 @@ class IsolatedApp:
     """
 
     _PATCHED = ("_ALERTS_FILE", "_alerts", "_alert_seq", "_ringing", "_alert_ringing",
-                "gemini_ears", "_call_active", "_dispatching", "_interrupt",
-                "_stop_listen", "_hangup_requested")
+                "gemini_ears", "_call_active", "_hangup_requested")
 
     board_calls = None
 
@@ -53,10 +72,9 @@ class IsolatedApp:
         dashboard._ringing = {}
         dashboard._alert_ringing = False
         dashboard._call_active = False
-        dashboard._dispatching = False
-        dashboard._interrupt = False
-        dashboard._stop_listen = False
         dashboard._hangup_requested = False
+        dashboard.floor._lease = None        # nothing owns the device
+        dashboard.listen_gate.reset()
         dashboard.history.clear()
 
     def tearDown(self):
@@ -66,6 +84,8 @@ class IsolatedApp:
         dashboard.recorder.record_ptt = self._saved_ptt
         for n, v in self._saved.items():
             setattr(dashboard, n, v)
+        dashboard.floor._lease = None
+        dashboard.listen_gate.reset()
         dashboard.history.clear()
         dashboard.history.extend(self._saved_history)
         self._tmpdir.cleanup()

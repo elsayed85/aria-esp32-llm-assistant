@@ -14,7 +14,7 @@ from server import app as dashboard
 from server import states
 from server.audio import scratch
 
-from tests.support import IsolatedApp   # absolute: `unittest discover` loads these top-level
+from tests.support import IsolatedApp, board_streaming   # absolute: discover loads these top-level
 
 
 class ApiBase(IsolatedApp, unittest.TestCase):
@@ -61,13 +61,10 @@ class BoardTelemetry(ApiBase):
 
     def test_busy_board_reports_503_rather_than_a_fake_failure(self):
         """While music/speech owns the half-duplex board, telemetry is paused."""
-        dashboard._dispatching = True
-        try:
+        with board_streaming():
             r = self.client.get("/api/board/status")
             self.assertEqual(r.status_code, 503)
             self.assertTrue(r.json()["busy"])
-        finally:
-            dashboard._dispatching = False
 
 
 class DirectBoardControls(ApiBase):
@@ -92,15 +89,12 @@ class DirectBoardControls(ApiBase):
 
     def test_busy_board_reports_503_instead_of_blocking_on_the_lock(self):
         """Was B13: these blocked on the TCP lock until the track ended."""
-        dashboard._dispatching = True
-        try:
+        with board_streaming():
             for path, body, wire in self.ROUTES:
                 r = self.client.post(path, json=body)
                 self.assertEqual(r.status_code, 503, path)
                 self.assertTrue(r.json()["busy"], path)
                 self.assertNotIn(wire, self.board_calls)   # never reached the board
-        finally:
-            dashboard._dispatching = False
 
     def test_failure_is_surfaced_on_the_event_bus(self):
         """The dashboard learns why a control failed, not just that it did."""
@@ -133,12 +127,9 @@ class Devices(ApiBase):
 
     def test_streaming_board_is_reported_online_without_probing(self):
         """A probe would time out and could disrupt playback, so it's skipped."""
-        dashboard._dispatching = True
-        try:
+        with board_streaming():
             d = self.client.get("/api/devices").json()
             self.assertTrue([x for x in d["devices"] if x["kind"] == "wifi"][0]["online"])
-        finally:
-            dashboard._dispatching = False
 
 
 class Alerts(ApiBase):
@@ -223,13 +214,10 @@ class PlayAudioUpload(ApiBase):
 
     def test_busy_device_is_rejected_rather_than_played_over(self):
         """Half-duplex: an upload must not stream on top of music."""
-        dashboard._dispatching = True
-        try:
+        with board_streaming():
             r = self.client.post("/api/play_audio?ext=wav", content=b"RIFFxxxx")
             self.assertEqual(r.status_code, 503)
             self.assertTrue(r.json()["busy"])
-        finally:
-            dashboard._dispatching = False
 
 
 class ScratchFiles(unittest.TestCase):
@@ -293,9 +281,9 @@ class Converse(ApiBase):
         self.assertEqual(r.json(), {"text": "", "reply": ""})
         self.assertEqual(dashboard.state.current(), "idle")
 
-    def test_stop_listening_sets_the_flag(self):
+    def test_stop_listening_opens_the_gate(self):
         self.assertEqual(self.client.post("/api/stop_listening").json(), {"ok": True})
-        self.assertTrue(dashboard._stop_listen)
+        self.assertTrue(dashboard.listen_gate.stopped)
 
 
 class WebSocketReplay(ApiBase):

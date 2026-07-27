@@ -12,13 +12,14 @@ import unittest
 from pathlib import Path
 
 from server import app as dashboard
+from server import session as sess
 
 
 class AlertsBase(unittest.IsolatedAsyncioTestCase):
     """Isolate every alert global + the persistence file + the lazy asyncio lock."""
 
     _GLOBALS = ("_alerts", "_alert_seq", "_ringing", "_alert_ringing", "_ALERTS_FILE",
-                "MAIN_LOOP", "_interrupt", "_lock", "ALERT_PINGS", "ALERT_GAP")
+                "MAIN_LOOP", "ALERT_PINGS", "ALERT_GAP")
 
     async def asyncSetUp(self):
         self._saved = {n: getattr(dashboard, n) for n in self._GLOBALS}
@@ -27,10 +28,11 @@ class AlertsBase(unittest.IsolatedAsyncioTestCase):
         dashboard._alert_seq = 0
         dashboard._ringing = {}
         dashboard._alert_ringing = False
-        dashboard._interrupt = False
         dashboard._ALERTS_FILE = Path(self._tmp.name) / "alerts.json"
         dashboard.MAIN_LOOP = asyncio.get_running_loop()
-        dashboard._lock = None            # the lazy lock must bind to THIS test's loop
+        # the floor's lock is lazy and binds to the running loop, so give each test a
+        # fresh one rather than reusing a lock attached to a closed loop
+        dashboard.floor = sess.DeviceFloor()
 
     async def asyncTearDown(self):
         for t in asyncio.all_tasks() - {asyncio.current_task()}:
@@ -300,7 +302,7 @@ class RingLifecycle(AlertsBase):
         self._orig_emit = dashboard.emit
         dashboard.board.command = lambda line, *a, **k: self.tones.append(line) or "OK"
 
-        async def _speak(text, delivery=None):
+        async def _speak(lease, text, delivery=None):
             self.spoken.append(text)
 
         async def _emit(t, **data):

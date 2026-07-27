@@ -35,6 +35,8 @@ from server.audio.scratch import discard, safe_ext, scratch
 from server.audio.stt import Transcriber
 from server.audio.tts import Speech
 from server.music.library import MusicLibrary
+from server import session as sess
+from server.session import DeviceFloor, ListenGate
 
 try:
     from server import gemini_tts     # Gemini multilingual TTS for the speak_text tool
@@ -127,15 +129,17 @@ _ALERTS_FILE = ROOT / "alerts.json"  # persist pending alerts so a restart doesn
 _ringing = {}         # aid -> {"stop": asyncio.Event, "label": str}: alerts sounding right now
 _alert_ringing = False  # any alert sounding -> a device button press dismisses it (see _button_loop)
 MAIN_LOOP = None       # captured on startup so worker threads can schedule alerts
-_stop_listen = False   # end the current listening turn early
-_interrupt = False     # stop the current playback (hang-up / end call)
+# Device ownership + the two stop signals live in server/session.py. `floor` serialises
+# every activity that drives the half-duplex board and makes a stop SCOPED (silencing a
+# timer no longer kills unrelated music); `listen_gate` ends the current listening turn.
+floor = DeviceFloor()
+listen_gate = ListenGate()
 _call_active = False   # continuous call loop running
 _hangup_requested = False  # end_call tool asked to hang up (after the current reply plays)
 _call_task = None
 CALL_MAX_EMPTIES = cfg.server.timing.call_max_empties   # silent listens before a call auto-hangs-up
 #                        so an abandoned call stops the orb sitting on "Listening" forever
 _pending_speech = None # wav queued by the speak_text tool (Gemini multilingual voice)
-_dispatching = False   # music/speech currently streaming to the device
 # When the SERVER stops a recording (hang up / interrupt) it closes the board's mic
 # socket; the firmware can't tell that from a real K2 press, so it latches a phantom
 # "k2"/"call". Swallow the first button read for a short grace after such a stop, so the
@@ -155,16 +159,6 @@ _music_shuffle = False
 _music_repeat = True   # keep music going when the queue empties (loop playlist / radio); Stop still stops
 _music_offset = 0      # resume byte offset into the current track's PCM
 _music_total = 1       # total PCM bytes of the current track (progress denominator)
-_lock = None           # created lazily on the running loop (py3.9-safe)
-
-
-def _get_lock():
-    global _lock
-    if _lock is None:
-        _lock = asyncio.Lock()
-    return _lock
-
-
 emit = bus.emit               # await emit(type, **data) -> every connected dashboard
 
 
@@ -230,7 +224,7 @@ async def _status_loop():
             # 'listening'/'speaking' when the device isn't. The browser ignores a
             # re-assert of the state it already shows, so there's no flicker.
             await emit("state", state=state.current())
-            idle = state.current() == "idle" and not _call_active and not _dispatching
+            idle = state.current() == "idle" and not _call_active and not floor.streaming
             if active.get("connected") and idle:
                 await _emit_status()
                 if n % RTC_EVERY == 0:
@@ -500,17 +494,22 @@ def _emit_alerts_soon():
 
 
 def _dismiss_ringing(which=None):
-    """Silence a sounding alert (or all of them). Sets each alert's stop Event so its
-    _run_alert loop wakes and stops, and trips _interrupt so an announcement that's
-    mid-playback cuts off at once (Stop feels instant). Must be called on the main loop."""
-    global _interrupt
+    """Silence a sounding alert (or all of them).
+
+    Sets each alert's stop Event so its _run_alert loop wakes and stops, and cancels the
+    device floor **only if an alert currently holds it**, so an announcement that's
+    mid-playback cuts off at once (Stop feels instant). Scoping that cancel to the alert
+    activity is the fix for dismissing a timer also killing unrelated music or speech —
+    it used to trip one global interrupt flag that every playback loop watched.
+    Must be called on the main loop.
+    """
     n = 0
     for aid, r in list(_ringing.items()):
         if (which is None or aid == which) and not r["stop"].is_set():
             r["stop"].set()
             n += 1
     if n:
-        _interrupt = True
+        floor.cancel(sess.ALERT)
     return n
 
 
@@ -534,8 +533,8 @@ async def _run_alert(aid, delay):
     plus a single spoken announcement, followed by a couple of quiet reminder chimes spaced
     ~18s apart — then it stops on its own (never escalates, never rings forever). Dismiss it
     at any time (any button on the device, or Stop on the dashboard) and it goes quiet at
-    once. Each ping is serialized on _lock so it can't interleave with a reply or a call."""
-    global _interrupt, _alert_ringing
+    once. Each ping claims the device floor, so it can't interleave with a reply or a call."""
+    global _alert_ringing
     try:
         await asyncio.sleep(delay)
     except asyncio.CancelledError:
@@ -553,17 +552,16 @@ async def _run_alert(aid, delay):
         for i in range(ALERT_PINGS):
             if stop.is_set():
                 break
-            async with _get_lock():
+            async with floor.claim(sess.ALERT) as lease:
                 if stop.is_set():
                     break
-                _interrupt = False
                 await emit("info", msg="⏰ %s" % label)
                 await set_state("speaking")
                 try:
                     for hz, ms in [(880, 170), (1175, 230)]:      # soft, friendly two-note chime
                         await asyncio.to_thread(board.command, "TONE %d %d" % (hz, ms))
                     if i == 0:                                    # announce once, calmly
-                        await _speak(label, "warm and gentle, not urgent")
+                        await _speak(lease, label, "warm and gentle, not urgent")
                 except Exception as e:
                     await emit("error", msg="alert: %s" % e)
                 await set_state("idle")
@@ -652,7 +650,7 @@ def _tool_speak_text(inp):
         return "What should I say, and in which language?"
     if not _device_available():
         return "The device isn't connected right now, so I can't play it."
-    if _dispatching or _music_queue or _pending_speech:
+    if floor.streaming or _music_queue or _pending_speech:
         return "The device is busy playing something — try again in a moment."
     try:
         raw = gemini_tts.synthesize(text, voice=inp.get("voice"), style=inp.get("style"))
@@ -762,14 +760,14 @@ tool_registry.register(Tool("cancel_alert", _DEV["cancel_alert"], _tool_cancel_a
 tool_registry.register(Tool("end_call", _DEV["end_call"], _tool_end_call))
 
 
-async def _speak_streaming(text, delivery=None):
+async def _speak_streaming(lease, text, delivery=None):
     """Speak the first sentence the moment its audio is ready, while the rest of the reply
     is still being generated — so time-to-first-word is ~one short TTS call instead of the
     whole reply. `speech.plan()` decides the clips (two at most; see its docstring).
-    Honours _interrupt (barge-in / hang-up) between the two clips."""
+    Checks the lease between the two clips, so a barge-in / hang-up drops the remainder."""
     clips = speech.plan(text)
     if len(clips) <= 1:
-        await _speak(text, delivery)
+        await _speak(lease, text, delivery)
         return
     head, tail = clips
     _t = time.time()
@@ -778,10 +776,10 @@ async def _speak_streaming(text, delivery=None):
     _dbg("[TIMING] tts first-sentence=%.1fs" % (time.time() - _t))
     await set_state("speaking")             # first clip is ready — the device speaks NOW
     try:
-        await _play_with_viz(head_wav)       # first words out fast; the rest keeps generating
+        await _play_with_viz(lease, head_wav)   # first words out fast; the rest keeps generating
     finally:
         discard(head_wav)
-    if _interrupt:
+    if lease.stopped:
         # asyncio.to_thread can't truly abort the in-flight TTS call, so let it finish in
         # the background and discard its clip. Cancelling only detaches the future — the
         # thread still writes the file, which would then leak.
@@ -790,38 +788,42 @@ async def _speak_streaming(text, delivery=None):
         return
     tail_wav = await tail_task
     try:
-        await _play_with_viz(tail_wav)
+        await _play_with_viz(lease, tail_wav)
     finally:
         discard(tail_wav)
 
 
-async def _play_with_viz(wav, fps=30, punch=False):
+async def _play_with_viz(lease, wav, fps=30, punch=False):
     """Play a WAV on the board while streaming its live loudness to the browser.
-    Interruptible: when `_interrupt` goes true we stop the viz and stop feeding
-    the board (which then drains its buffer and falls silent) — for hang-up.
-    punch=True uses a beat-emphasis envelope (music); default is speech."""
+
+    Interruptible: when the LEASE is cancelled we stop the viz and stop feeding the board
+    (which then drains its buffer and falls silent). Scoped to this activity, so silencing
+    a timer can't stop unrelated music. punch=True uses a beat-emphasis envelope (music).
+    """
     levels = await asyncio.to_thread(wav_levels, wav, fps, punch)
-    play_task = asyncio.create_task(asyncio.to_thread(board.play_wav, wav, lambda: _interrupt))
-    dt = 1.0 / fps
-    for lv in levels:
-        if _interrupt:
-            break
-        await emit("level", v=round(lv, 3))
-        await asyncio.sleep(dt)
-    await emit("level", v=0)
-    try:
-        await play_task
-    except Exception as e:
-        await emit("error", msg="play: %s" % e)
+    with lease.streaming():
+        play_task = asyncio.create_task(
+            asyncio.to_thread(board.play_wav, wav, lambda: lease.stopped))
+        dt = 1.0 / fps
+        for lv in levels:
+            if lease.stopped:
+                break
+            await emit("level", v=round(lv, 3))
+            await asyncio.sleep(dt)
+        await emit("level", v=0)
+        try:
+            await play_task
+        except Exception as e:
+            await emit("error", msg="play: %s" % e)
 
 
-async def _speak(text, delivery=None):
+async def _speak(lease, text, delivery=None):
     _t = time.time()
     wav = await asyncio.to_thread(speech.synth, text, delivery)
     _dbg("[TIMING] tts+afconvert=%.1fs" % (time.time() - _t)); _t = time.time()
     await set_state("speaking")             # audio is ready — the device speaks NOW
     try:
-        await _play_with_viz(wav)
+        await _play_with_viz(lease, wav)
     finally:
         discard(wav)
     _dbg("[TIMING] play=%.1fs" % (time.time() - _t))
@@ -832,30 +834,28 @@ def _queue_speech(path):
     _pending_speech = path
 
 
-async def _play_pending_speech():
-    """If the speak_text tool queued a Gemini voice clip, play it after the reply."""
-    global _pending_speech, _dispatching, _interrupt
+async def _play_pending_speech(lease):
+    """If the speak_text tool queued a Gemini voice clip, play it after the reply.
+    Runs under the caller's lease — it is part of the same turn, not a new claim."""
+    global _pending_speech
     if not _pending_speech:
         return
     path, _pending_speech = _pending_speech, None
-    _dispatching = True
-    _interrupt = False
     try:
         await emit("info", msg="🗣 multilingual voice")
         await set_state("speaking")
-        await _play_with_viz(path)
+        await _play_with_viz(lease, path)
     except Exception as e:
         await emit("error", msg="speak_text: %s" % e)
     finally:
         discard(path)
-        _dispatching = False
-        await set_state("idle")
 
 
 # ---------- music player: a background queue with live controls ----------
-# The board is half-duplex (one I2S bus), so music runs as a foreground activity: while
-# _dispatching is set, _status_loop and _button_loop stand down and the player owns the
-# device. Controls (next/prev/pause/resume/stop/shuffle) arrive as one-shot _music_cmd
+# The board is half-duplex (one I2S bus), so the player takes the device floor around each
+# streaming segment: while it streams, _status_loop and _button_loop stand down. Pausing
+# releases the floor, so you can talk to the device while music is paused.
+# Controls (next/prev/pause/resume/stop/shuffle) arrive as one-shot _music_cmd
 # values — from the dashboard buttons/API or the music_control tool — and are consumed by
 # the player between chunks. On-device K2 during music closes the socket (barge-in) → we
 # stop the music so the button loop can pick up the press as a talk turn.
@@ -889,9 +889,8 @@ def _music_enqueue(items):
 
 def _music_start():
     """Ensure the background player task is running (call from the event loop)."""
-    global _music_task, _dispatching
+    global _music_task
     if _music_task is None or _music_task.done():
-        _dispatching = True         # claim the board now so the button/status loops stand down
         _music_task = asyncio.create_task(_music_player())
 
 
@@ -945,38 +944,46 @@ def _music_signal(action):
             "pause": "Paused.", "resume": "Resumed."}[action]
 
 
-async def _play_track(pcm, levels):
+async def _play_track(lease, pcm, levels):
     """Stream one track with viz, honouring pause/resume/next/prev/stop. Returns the
-    outcome: 'end' (finished), 'next', 'prev', or 'stop'."""
-    global _music_cmd, _music_paused, _music_offset, _dispatching
+    outcome: 'end' (finished), 'next', 'prev', or 'stop'.
+
+    The floor is claimed around each STREAMING segment rather than for the whole track,
+    because pausing has to free the device: you can talk to it while music is paused, and
+    resuming simply waits for the floor again.
+    """
+    global _music_cmd, _music_paused, _music_offset
     fps = 30; dt = 1.0 / fps
     n = max(1, len(pcm))
     _music_offset = 0
     while _music_offset < len(pcm):
-        box = {"off": _music_offset, "stop": False}
-        play_task = asyncio.create_task(asyncio.to_thread(
-            board.stream_pcm, pcm, _music_offset,
-            lambda: box["stop"], lambda i: box.__setitem__("off", i)))
-        last_prog = 0.0
-        while not play_task.done():
-            if _music_cmd in ("next", "prev", "stop", "pause") or _interrupt:
-                box["stop"] = True
-                break
-            _music_offset = box["off"]                     # keep the live position visible to
-            #                                                _music_state() so a refreshed tab / API
-            #                                                reader gets the true pos, not a stale 0
-            li = min(len(levels) - 1, int(box["off"] / n * len(levels)))
-            await emit("level", v=round(levels[li], 3))
-            now = time.time()
-            if now - last_prog > 0.25:                     # throttle the progress bar
-                await emit("nowprogress", pos=box["off"], total=len(pcm))
-                last_prog = now
-            await asyncio.sleep(dt)
-        await play_task
-        _music_offset = box["off"]
-        await emit("level", v=0)
+        async with floor.claim(sess.MUSIC, lease):
+            await set_state("music")
+            with lease.streaming():
+                box = {"off": _music_offset, "stop": False}
+                play_task = asyncio.create_task(asyncio.to_thread(
+                    board.stream_pcm, pcm, _music_offset,
+                    lambda: box["stop"], lambda i: box.__setitem__("off", i)))
+                last_prog = 0.0
+                while not play_task.done():
+                    if _music_cmd in ("next", "prev", "stop", "pause") or lease.stopped:
+                        box["stop"] = True
+                        break
+                    _music_offset = box["off"]             # keep the live position visible to
+                    #                                        _music_state() so a refreshed tab /
+                    #                                        API reader sees the true pos
+                    li = min(len(levels) - 1, int(box["off"] / n * len(levels)))
+                    await emit("level", v=round(levels[li], 3))
+                    now = time.time()
+                    if now - last_prog > 0.25:             # throttle the progress bar
+                        await emit("nowprogress", pos=box["off"], total=len(pcm))
+                        last_prog = now
+                    await asyncio.sleep(dt)
+                await play_task
+                _music_offset = box["off"]
+                await emit("level", v=0)
         cmd, _music_cmd = _music_cmd, None
-        if _interrupt:
+        if lease.stopped:
             return "stop"
         if cmd is None:
             # streamer returned on its own: finished, or the board closed early
@@ -984,32 +991,26 @@ async def _play_track(pcm, levels):
             return "end" if box["off"] >= len(pcm) else "stop"
         if cmd == "pause":
             _music_paused = True
-            # Paused = the board is FREE (we're not streaming). Release the dispatch
-            # claim so the button + status loops resume and you can talk to the device
-            # while paused — previously pause kept _dispatching=True and the device was
-            # unusable until you fully Stopped the music.
-            _dispatching = False
+            # Paused = the board is FREE: the floor was released when we left the claim
+            # above, so the button + status loops resume and you can talk to the device
+            # while paused.
             await set_state("idle")
             await _emit_nowplaying()
-            while _music_paused and _music_cmd is None and not _interrupt:
+            while _music_paused and _music_cmd is None and not lease.stopped:
                 await asyncio.sleep(0.1)
             resume_cmd, _music_cmd = _music_cmd, None
-            if _interrupt:
-                _music_paused = False
+            _music_paused = False
+            if lease.stopped:
                 return "stop"
             if resume_cmd in ("next", "prev", "stop"):
-                _music_paused = False
                 return resume_cmd
-            # Resuming: a talk turn or call may have grabbed the board while we were
-            # paused. Wait for it to finish before re-claiming, so music doesn't stream
-            # on top of speech (half-duplex — one I2S bus).
-            while (state.current() != "idle" or _call_active) and not _interrupt:
+            # Resuming: don't cut into a live call, which owns the interaction even between
+            # its turns (it is listening). An in-progress reply needs no check — re-entering
+            # the claim above blocks on the floor until it finishes.
+            while _call_active and not lease.stopped:
                 await asyncio.sleep(0.1)
-            _music_paused = False
-            if _interrupt:
+            if lease.stopped:
                 return "stop"
-            _dispatching = True                            # re-claim the board for streaming
-            await set_state("music")                       # resume from _music_offset
             await _emit_nowplaying()
             continue
         return cmd                                         # next / prev / stop
@@ -1019,9 +1020,9 @@ async def _play_track(pcm, levels):
 async def _music_player():
     """Play through the queue, auto-advancing, until it's empty or stopped."""
     global _music_current, _music_task, _music_paused, _music_offset, _music_total
-    global _dispatching, _interrupt
-    _dispatching = True
-    _interrupt = False
+    # One cancel token for the whole session: the floor is claimed and released per
+    # streaming segment (see _play_track), but a stop must reach us across those gaps.
+    lease = sess.Lease(sess.MUSIC)
     try:
         while True:
             nxt = _music_pop()
@@ -1049,8 +1050,9 @@ async def _music_player():
             _music_total = max(1, len(pcm))
             await emit("info", msg="♪ playing %s" % name)
             await _emit_nowplaying()
-            await set_state("music")          # its own state — not "speaking" (that's Aria talking)
-            outcome = await _play_track(pcm, levels)
+            # "music" is its own state, not "speaking" (that's Aria talking); _play_track
+            # sets it as each streaming segment takes the floor.
+            outcome = await _play_track(lease, pcm, levels)
             if outcome == "stop":
                 _music_queue.clear()
                 break
@@ -1070,18 +1072,19 @@ async def _music_player():
         _music_offset = 0
         _music_total = 1
         _music_session.clear()          # fresh session next time playback starts
-        _dispatching = False
         await _emit_nowplaying()
         await set_state("idle")
 
 
 async def _respond(text):
     """One assistant turn: Claude(+tools) → adaptive speech → any queued music.
-    Guarded by a single lock so a typed message can't interleave with the call
-    loop and corrupt the conversation history."""
-    global _interrupt
-    async with _get_lock():
-        _interrupt = False
+
+    Holds the floor for the WHOLE turn, LLM time included, so a typed message can't
+    interleave with the call loop and corrupt the conversation history. The device only
+    counts as streaming while audio is actually playing (see Lease.streaming), which is
+    what the telemetry poller and the busy responses check.
+    """
+    async with floor.claim(sess.SPEECH) as lease:
         _t = time.time()
         reply, delivery = await asyncio.to_thread(_claude, text)
         _dbg("[TIMING] claude(+tools)=%.1fs reply_len=%d" % (time.time() - _t, len(reply)))
@@ -1090,12 +1093,13 @@ async def _respond(text):
         # silent then. _speak_streaming / _speak flip to "speaking" the moment audio
         # actually starts on the board, so the caption matches what the device is doing.
         try:
-            await _speak_streaming(reply, delivery)
+            await _speak_streaming(lease, reply, delivery)
         except Exception as e:
             await emit("error", msg="speak: %s" % e)
-        await _play_pending_speech()
-        if _music_queue and (_music_task is None or _music_task.done()):
-            _music_start()          # play tracks the music tools queued, after the spoken reply
+        await _play_pending_speech(lease)
+    if _music_queue and (_music_task is None or _music_task.done()):
+        # Started after releasing the floor, so the player can take it for its first track.
+        _music_start()
     return reply
 
 
@@ -1205,7 +1209,7 @@ async def board_read(what):
     op = {"status": "STATUS", "scan": "SCAN", "rtc": "RTC"}.get(what)
     if not op:
         return JSONResponse({"error": "unknown"}, status_code=404)
-    if _dispatching:
+    if floor.streaming:
         # Half-duplex: music/speech owns the board right now. Don't block on the lock for
         # ~20s and time out — say so, so the UI shows "busy" instead of a fake failure.
         return JSONResponse({"busy": True, "error": "device is playing — telemetry paused"}, status_code=503)
@@ -1231,7 +1235,7 @@ async def _board_write(op, line, echo):
         letting the exception escape as an unhandled 500 with a stack trace — the
         dashboard's post() helper only surfaced that as a bare "HTTP 500" toast.
     """
-    if _dispatching:
+    if floor.streaming:
         return JSONResponse({"ok": False, "busy": True,
                              "error": "device is playing — controls paused "
                                       "(K1/K3 adjust volume on the device)"},
@@ -1267,15 +1271,16 @@ async def api_gain(g: int = Body(12, embed=True)):
 
 @app.post("/api/say")
 async def api_say(text: str = Body(..., embed=True)):
-    global _interrupt
-    _interrupt = False
-    await set_state("speaking")
-    await emit("info", msg="speaking: %s" % text)
-    try:
-        await _speak(text)
-    except Exception as e:
-        await emit("error", msg="speak: %s" % e)
-    await set_state("idle")
+    # Claims the floor like every other speech path. It used to speak without taking the
+    # turn lock at all, so typing "say this" during a call fought the call for the board.
+    async with floor.claim(sess.SPEECH) as lease:
+        await set_state("speaking")
+        await emit("info", msg="speaking: %s" % text)
+        try:
+            await _speak(lease, text)
+        except Exception as e:
+            await emit("error", msg="speak: %s" % e)
+        await set_state("idle")
     return {"ok": True}
 
 
@@ -1293,8 +1298,7 @@ SILENCE_MS = 1300     # trailing silence before we decide you've finished (tunab
 
 async def _listen_once():
     """One VAD listening turn; streams live mic loudness. Returns transcript or ''."""
-    global _stop_listen
-    _stop_listen = False
+    listen_gate.reset()
     in_call = _call_active
     await set_state("listening")
     loop = asyncio.get_running_loop()
@@ -1307,7 +1311,7 @@ async def _listen_once():
 
     # stop early if the user taps stop, or (in a call) if the call was hung up
     def should_stop():
-        return _stop_listen or (in_call and not _call_active)
+        return listen_gate.stopped or (in_call and not _call_active)
 
     # Primary: Gemini Live "ears" — speech-aware VAD + transcription in one, so
     # noise doesn't trigger it and it returns the text directly (no Whisper).
@@ -1343,8 +1347,7 @@ async def _listen_once():
 
 @app.post("/api/stop_listening")
 async def api_stop_listening():
-    global _stop_listen
-    _stop_listen = True
+    listen_gate.stop()
     return {"ok": True}
 
 
@@ -1425,8 +1428,7 @@ async def _listen_fast():
     instantly with green reactive waves — no cloud-session setup lag (that lag made
     button turns miss the first words). The press is the start signal, so we don't
     need Gemini's noise-robust VAD here."""
-    global _stop_listen
-    _stop_listen = False
+    listen_gate.reset()
     await set_state("listening")
     loop = asyncio.get_running_loop()
 
@@ -1438,7 +1440,7 @@ async def _listen_fast():
 
     wav = scratch("rec_ptt")
     try:
-        res = await asyncio.to_thread(recorder.record_ptt, wav, 15, 1200, on_level, lambda: _stop_listen)
+        res = await asyncio.to_thread(recorder.record_ptt, wav, 15, 1200, on_level, lambda: listen_gate.stopped)
         await emit("level", v=0)
         if res.get("dur", 0) < 0.4:                # essentially nothing captured
             return ""
@@ -1499,7 +1501,7 @@ async def _button_loop():
     fast_until = 0.0
     while True:
         await asyncio.sleep(0.25 if time.time() < fast_until else 0.8)
-        if state.current() != "idle" or _call_active or _dispatching:
+        if state.current() != "idle" or _call_active or floor.streaming:
             fast_until = time.time() + 10      # activity now -> poll snappily once it frees up
             continue                           # half-duplex: don't poll mid-turn
         try:
@@ -1538,10 +1540,9 @@ async def _button_loop():
 async def _start_call():
     """Begin a hands-free call loop (listen → reply → repeat). Idempotent. Used by
     the dashboard orb AND the device (hold the talk button)."""
-    global _call_active, _call_task, _interrupt, _hangup_requested
+    global _call_active, _call_task, _hangup_requested
     if _call_active:
         return False
-    _interrupt = False
     _hangup_requested = False        # clear any stale hang-up flag from a prior call
     active["connected"] = True
     _call_active = True
@@ -1553,10 +1554,10 @@ async def _start_call():
 
 async def _end_call():
     """Hang up the active call, cutting any in-flight speech so it's instant."""
-    global _call_active, _stop_listen, _interrupt, _swallow_press_until
+    global _call_active, _swallow_press_until
     _call_active = False
-    _stop_listen = True
-    _interrupt = True          # cut any in-flight speech/music so hang-up is instant
+    listen_gate.stop()
+    floor.cancel()             # cut whatever is playing so hang-up is instant
     _swallow_press_until = time.time() + BTN_SWALLOW   # eat the phantom latch the mic-socket close leaves
     await emit("call", active=False)
     # Clear the orb/caption (and the device ring) right away instead of waiting for
@@ -1585,12 +1586,12 @@ def _device_hangup_check():
     The teardown flags are set *synchronously* here (not via a scheduled coroutine) so
     the call loop is guaranteed to see `_call_active=False` on its very next check; the
     browser 'call' event is the only piece that needs the loop."""
-    global _call_active, _stop_listen, _interrupt
+    global _call_active
     try:
         if json.loads(board.command("BTNGET")).get("btn") == "call":
             _call_active = False
-            _stop_listen = True
-            _interrupt = True
+            listen_gate.stop()
+            floor.cancel()
             if MAIN_LOOP is not None:
                 asyncio.run_coroutine_threadsafe(emit("call", active=False), MAIN_LOOP)
                 # a device-side hang-up must clear the dashboard caption + ring too,
@@ -1724,7 +1725,7 @@ async def api_devices():
     # definitely online — and its single TCP connection is busy, so a STATUS probe
     # would just queue behind the stream. Skip it and report online, so a page refresh
     # mid-music still auto-connects instead of falling back to the picker.
-    if _dispatching or _call_active:
+    if floor.streaming or _call_active:
         online = True
     else:
         online = await asyncio.to_thread(board.probe)
@@ -1756,35 +1757,34 @@ async def api_select(ip: str = Body(...), port: int = Body(8888)):
 
 @app.post("/api/connect")
 async def api_connect():
-    global _interrupt
-    _interrupt = False
     active["connected"] = True
     active["online"] = None      # re-probe on next use rather than trusting a stale False
     await emit("info", msg="🔌 connected")
-    await set_state("speaking")
-    try:
-        await asyncio.to_thread(board.command, "TONE 880 130")    # quick chime
-        await _speak(CONNECT_LINE, "bright and welcoming")
-    except Exception as e:
-        await emit("error", msg="connect: %s" % e)
-    await set_state("idle")
+    async with floor.claim(sess.SPEECH) as lease:      # greeting is speech like any other
+        await set_state("speaking")
+        try:
+            await asyncio.to_thread(board.command, "TONE 880 130")    # quick chime
+            await _speak(lease, CONNECT_LINE, "bright and welcoming")
+        except Exception as e:
+            await emit("error", msg="connect: %s" % e)
+        await set_state("idle")
     return {"ok": True, "connected": True}
 
 
 @app.post("/api/disconnect")
 async def api_disconnect():
-    global _interrupt, _call_active
+    global _call_active
     _call_active = False
-    _interrupt = False
     active["connected"] = False
     await emit("info", msg="🔌 disconnecting")
-    await set_state("speaking")
-    try:
-        await _speak(DISCONNECT_LINE, "soft and calm")
-        await asyncio.to_thread(board.command, "TONE 523 150")    # falling chime
-    except Exception as e:
-        await emit("error", msg="disconnect: %s" % e)
-    await set_state("idle")
+    async with floor.claim(sess.SPEECH) as lease:
+        await set_state("speaking")
+        try:
+            await _speak(lease, DISCONNECT_LINE, "soft and calm")
+            await asyncio.to_thread(board.command, "TONE 523 150")    # falling chime
+        except Exception as e:
+            await emit("error", msg="disconnect: %s" % e)
+        await set_state("idle")
     return {"ok": True, "connected": False}
 
 
@@ -1800,13 +1800,12 @@ def safe_ext(ext, default="bin"):
 async def api_play_audio(request: Request):
     """Play an uploaded audio file (mp3/m4a/wav/…) through the board with live
     visualisation. Body is the raw file bytes; ?ext= sets the source extension."""
-    global _interrupt, _dispatching
     ext = safe_ext(request.query_params.get("ext"))
     name = request.query_params.get("name", "audio")
     raw = await request.body()
     if not raw:
         return JSONResponse({"error": "empty body"}, status_code=400)
-    if _dispatching:
+    if floor.streaming:
         # Half-duplex: music/speech already owns the board. Say so instead of streaming
         # a second source on top of it (both used to convert into the same scratch WAV).
         return JSONResponse({"ok": False, "busy": True,
@@ -1815,23 +1814,21 @@ async def api_play_audio(request: Request):
     src, final = scratch("upload", ext), scratch("upload_pcm")
     with open(src, "wb") as f:
         f.write(raw)
-    _interrupt = False
-    _dispatching = True          # claim the board so the poll loops stand down
     await emit("info", msg="♪ playing %s (%d KB)" % (name, len(raw) // 1024))
-    await set_state("speaking")
-    try:
-        await asyncio.to_thread(
-            subprocess.run,
-            ["afconvert", "-f", "WAVE", "-d", "LEI16@16000", "-c", "1", src, final],
-            check=True,
-        )
-        await _play_with_viz(final)
-    except Exception as e:
-        await emit("error", msg="audio: %s" % e)
-    finally:
-        discard(src, final)
-        _dispatching = False
-    await set_state("idle")
+    async with floor.claim(sess.UPLOAD) as lease:
+        await set_state("speaking")
+        try:
+            await asyncio.to_thread(
+                subprocess.run,
+                ["afconvert", "-f", "WAVE", "-d", "LEI16@16000", "-c", "1", src, final],
+                check=True,
+            )
+            await _play_with_viz(lease, final)
+        except Exception as e:
+            await emit("error", msg="audio: %s" % e)
+        finally:
+            discard(src, final)
+        await set_state("idle")
     return {"ok": True}
 
 
