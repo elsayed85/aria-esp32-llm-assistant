@@ -13,18 +13,21 @@ runs on a small server (your Mac now → a Pi/cloud later).
 |---|---|
 | [HARDWARE.md](HARDWARE.md) | The board: full pinout, buttons, TCA9555 expander, battery, LCD/camera headers, WiFi |
 | [FIRMWARE.md](FIRMWARE.md) | `firmware/voice_server.py` on the device: the TCP command protocol, ring state machine, buttons, audio, **deploy steps** |
-| [SERVER.md](SERVER.md) | `server/` the brain: STT→LLM→TTS pipeline, tools, models, endpoints, **how to run** |
+| [SERVER.md](SERVER.md) | `server/` the brain: the object graph, STT→LLM→TTS pipeline, tools, models, endpoints, **how to run** |
 | [RUNBOOK.md](RUNBOOK.md) | Operating it day-to-day + **troubleshooting** every gotcha we hit |
 | [DEPLOY.md](DEPLOY.md) | Making it **reliable & usable anywhere** — board-dials-home over WSS, Pi + Cloudflare Tunnel, phased plan |
 | [../MASTERPLAN.md](../MASTERPLAN.md) | The roadmap: what's built and what's next (phases) |
 
 ## What it does today
 - **Press K2 → beep → talk → it answers** out loud. No laptop interaction needed while it runs.
+- **Hold K2 → hands-free call mode:** it keeps listening and replying until you hang up (hold K2
+  again, tap End on the dashboard, or just say goodbye — it hangs up itself when a chat has wrapped).
 - **Buttons:** K1 volume down · K2 talk (press again to stop / barge-in) · K3 volume up · BOOT new conversation.
 - **Feedback = sound + colour:** a "go" beep, reactive green waves while you talk, amber "thinking"
   comet while it works, violet reactive waves while it speaks, red blink + tone if it didn't catch you.
 - **Tools:** weather, time, world holidays, German trains, timers/alarms/reminders, mood light,
-  volume, chime, multilingual speech, live web search.
+  volume, chime, multilingual speech (any language, Gemini voice), the local music library
+  (search/play/playlist/transport/download), live web search, and hanging up the call.
 - **Runs on Claude Haiku** (fastest model measured) with OpenAI Whisper (STT) + OpenAI TTS.
 
 ## 30-second mental model

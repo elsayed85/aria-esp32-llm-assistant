@@ -37,7 +37,7 @@ Open **http://127.0.0.1:8000**. You get: a **Talk** button (record → Claude �
 speak), type-to-ask / type-to-speak, device telemetry (WiFi/RAM/uptime, I2C scan,
 RTC), LED colour + tone + volume + mic-gain controls, a live **conversation**
 panel, and a real-time **event log** of every step. The RGB ring shows state from the
-one contract (`server/state.py`): rainbow=idle, green=listening, amber=thinking,
+one contract (`server/states.py`): rainbow=idle, green=listening, amber=thinking,
 orange=tools, violet=speaking.
 
 ### Command line (legacy)
@@ -70,24 +70,38 @@ loads the single dashboard UI from `web/`. Non-secret tunables live in `config/*
 the system prompt in `prompts/system.txt`, and secrets stay in `.env` (API keys) +
 `firmware/wifi_config.py` (WiFi).
 
+This tree is the one file-layout reference in the repo; the other docs describe behaviour
+and link here rather than repeating it.
+
 ```
 iot/
 ├── server/                 # the brain (Python package) — run: python -m server
 │   ├── __main__.py         #   entrypoint (uvicorn, 127.0.0.1:8000)
-│   ├── app.py              #   FastAPI app: routes, WebSocket, pipeline, music, call loop, buttons, alerts
+│   ├── aria.py             #   THE composition root: builds + wires every service below
+│   ├── app.py              #   the running server: one Aria + the app in front of it
+│   ├── api/                #   HTTP/WS routes, one router per area
+│   │                       #     pages · ws · board · voice · calls · music · devices · alerts
+│   ├── brain/              #   llm.py (tool loop + memory) · turn.py (listen→think→speak)
+│   │                       #     call.py (hands-free mode, four ways to end)
+│   ├── tools/              #   one class per LLM tool + the registry (base.py)
+│   │                       #     sources/ = keyless weather/time/holiday/train APIs
+│   ├── device/             #   client.py (serialized TCP to the board) · recorder.py (mic)
+│   │                       #     vad.py (endpointing) · presence.py (adopted? reachable?)
+│   ├── audio/              #   convert · dsp · scratch (temp files) · stt · tts
+│   ├── music/              #   library.py (scan/search/download) · player.py · tags.py
+│   ├── states.py           #   THE UI state contract (server + browser + firmware)
+│   ├── session.py          #   who owns the half-duplex device (floor + leases)
+│   ├── bus.py              #   the WebSocket event bus
+│   ├── alerts.py           #   timers/alarms/reminders (persisted to alerts.json)
+│   ├── telemetry.py        #   the board-polling loop + the stuck-state watchdog
+│   ├── buttons.py          #   the K1/K2/K3/BOOT loop (the no-laptop interface)
 │   ├── config.py           #   loads config/*.yaml + .env
 │   ├── paths.py            #   repo-root anchor (ROOT)
-│   ├── state.py            #   THE UI state contract (single source of truth)
-│   ├── musiclib.py         #   local music library (scan/search/download)
-│   ├── boardctl.py         #   serialized TCP client to the board
 │   ├── gemini_tts.py       #   Gemini multilingual TTS (speak_text)
-│   ├── gemini_ears.py      #   Gemini Live STT (call-mode "ears")
-│   ├── music_meta.py       #   ID3/MP4 tag + cover-art reader
-│   └── tools/              #   one class per LLM tool + the registry (base.py),
-│                           #   sources/ = the keyless weather/time/holiday/train APIs
+│   └── gemini_ears.py      #   Gemini Live STT (call-mode "ears")
 ├── firmware/               # MicroPython for the ESP32 board
 │   ├── voice_server.py     #   deployed as :main.py (TCP :8888; audio + control/telemetry)
-│   ├── states_gen.py       #   GENERATED from server/state.py (make check-states)
+│   ├── states_gen.py       #   GENERATED from server/states.py (make check-states)
 │   └── wifi_config.py      #   board WiFi creds (gitignored) + wifi_config.example.py
 ├── web/                    # the ONE dashboard UI (no build step)
 │   ├── index.html
@@ -95,7 +109,7 @@ iot/
 ├── config/                 # server.yaml (models, home, timing) + device.yaml (board ip/port, fs, hold_ms, wifi)
 ├── prompts/system.txt      # the LLM system prompt
 ├── scripts/gen_states.py   # regenerates firmware/states_gen.py from the contract
-├── tests/                  # `make test` smoke tests (stdlib unittest)
+├── tests/                  # `make test` safety net (stdlib unittest, no hardware)
 ├── legacy/                 # archived old CLI (converse/ask/say/tts/… + board.conf)
 ├── docs/  music/  refs/  Makefile  README.md  MASTERPLAN.md  .env(.example)
 ```
@@ -139,22 +153,22 @@ Chip: ESP32-S3R8, 8MB octal PSRAM, 16MB flash. Native USB-Serial/JTAG (no button
 
 ## Next steps & capabilities to add
 
-**Make it snappier / more hands-free**
-- **VAD** (voice activity detection): auto-stop recording when you stop talking, instead of a fixed 5s window — the biggest UX win.
-- **Wake word** ("Hey Claude") so no trigger is needed at all.
-- **Streaming replies:** stream Claude's text and TTS it sentence-by-sentence so it starts speaking sooner.
-- **Barge-in:** interrupt the assistant while it's talking.
-- **Board button trigger:** use the onboard "Assist" button (TCA9555 pin 10) instead of the Mac.
+**Already shipped** (this list used to be the roadmap): VAD endpointing, sentence-streamed
+replies, barge-in, the board buttons as the primary trigger, the RGB ring as a shared state
+contract, hands-free call mode, and the tool set (weather · time · holidays · trains ·
+timers/alarms/reminders · mood light · volume · chime · multilingual speech · music ·
+web search). The board already boots into `main.py` on power-up, so it needs no Mac to start.
 
-**Make it a "real" assistant (give Claude tools)**
-- **RGB LED status:** light the 7-LED ring for idle / listening / thinking / speaking states (great feedback; see `refs/examples/demo.py` for LED control).
-- **Actions/tools:** timers & alarms, control the LEDs, read the RTC clock, web search (Claude's `web_search` tool), play music/audio from the SD card, smart-home control.
-- **Long-term memory:** remember facts about you across sessions.
-- **Camera → vision:** the board has a camera header; add a camera and Claude can *see* ("what am I looking at?").
-
-**Make it untethered / standalone**
-- Set `firmware/voice_server.py` as the board's `main.py` so it auto-starts on boot (runs on USB power or a battery, no Mac needed to launch it).
-- Fully standalone (no Mac): have the board call the APIs over WiFi directly, or move to **ESP-IDF** (Waveshare's own audio demos use it; best-supported path for on-device audio).
+**Still open**
+- **Wake word** ("Hey Aria") so no press is needed at all.
+- **Long-term memory:** remember facts about you across sessions (the transcript is currently
+  bounded to the last N turns and cleared by BOOT).
+- **True streamed TTS:** feed PCM to one persistent board `PLAY` to remove the ~0.4 s gap
+  between the two spoken clips.
+- **Camera → vision:** the board has a camera header; add one and the assistant can *see*.
+- **Off-laptop:** move the brain to a Pi or a small cloud box — see [`docs/DEPLOY.md`](docs/DEPLOY.md).
+- **Fully standalone (no server):** the board calling the APIs itself would mean ESP-IDF
+  rather than MicroPython (Waveshare's own audio demos use it).
 
 See `refs/docs/NOTES.md` for the deep technical reference (register sequences,
 source links, exact models, and how each piece was built).

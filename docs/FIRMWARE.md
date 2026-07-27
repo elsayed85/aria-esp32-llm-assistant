@@ -5,7 +5,7 @@ Runs on the board as **`main.py`** (auto-starts at boot). It joins WiFi (from
 turn-based: the Mac server opens one connection per command. The board owns its ring
 animation and its buttons; the Mac owns the AI brain. Its ring colours + auto-revert timers
 come from **`firmware/states_gen.py`**, generated from the shared state contract
-(`server/state.py`) — never hand-edit it; run `make check-states` to regenerate.
+(`server/states.py`) — never hand-edit it; run `make check-states` to regenerate.
 
 ## TCP command protocol (`:8888`)
 One line per command, `\n`-terminated. Text commands reply with one line.
@@ -105,4 +105,5 @@ PORT=/dev/cu.usbmodem1101   # check: ls /dev/cu.usbmodem*
 - Needs a **USB data cable** to the Mac (USB *power* alone won't expose the serial port — check
   `ls /dev/cu.usbmodem*`). There is **no firmware-over-WiFi** path.
 - `firmware/wifi_config.py` (SSID/PASSWORD) is deployed the same way: `... fs cp firmware/wifi_config.py :wifi_config.py` + reset.
-- Verify after reset: `./.venv/bin/python -c "from server import boardctl; print(boardctl.cmd('STATUS'))"`.
+- Verify after reset: `curl -s localhost:8000/api/board/status` (or start the server and watch the
+  dashboard tiles fill in).

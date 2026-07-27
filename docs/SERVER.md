@@ -1,9 +1,29 @@
 # Server — `server/` (the brain)
 
-The **`server/`** Python package: a FastAPI app on **`127.0.0.1:8000`** (`server/app.py`,
-launched via `server/__main__.py`). It's the brain: speech-to-text → LLM (+ tools) →
-text-to-speech, plus the button loop and telemetry. The browser dashboard is **optional**
-(handy for monitoring); the device works from the buttons alone.
+The **`server/`** Python package: a FastAPI app on **`127.0.0.1:8000`** (launched via
+`server/__main__.py`). It's the brain: speech-to-text → LLM (+ tools) → text-to-speech, plus
+the button loop and telemetry. The browser dashboard is **optional** (handy for monitoring);
+the device works from the buttons alone.
+
+**Two files to start from.** `server/aria.py` builds and wires every service — read it top to
+bottom and you have the whole object graph. `server/app.py` is then three lines: one `Aria`,
+and `create_app()` from `server/api/`. Nothing else constructs anything, which is why a test
+can build its own assistant. (For the file layout, see the tree in the
+[top-level README](../README.md#project-structure) — it's the one copy.)
+
+| Object (in `aria.py` order) | Owns |
+|---|---|
+| `bus` · `states` | the WebSocket fan-out · the one UI state contract |
+| `floor` · `listen_gate` | who owns the half-duplex device · "stop listening" |
+| `board` · `recorder` · `presence` | one TCP connection · the mic · adopted?/reachable? |
+| `stt` · `speech` · `library` | Whisper · OpenAI TTS · the music on disk |
+| `player` | the queue, and the device while a track plays |
+| `tools` | the registry: one class per tool, each given only what it needs |
+| `brain` | the LLM tool loop and the (bounded) conversation |
+| `turns` | one interaction: listen → think → speak |
+| `call` | hands-free mode: turns in a loop, with four ways to end |
+| `scheduler` | timers/alarms/reminders, persisted to `alerts.json` |
+| `poller` · `buttons` | the telemetry loop · the K1/K2/K3/BOOT loop |
 
 Run it: `./.venv/bin/python -u -m server` (or `make dash`; see [RUNBOOK.md](RUNBOOK.md) for
 background/restart).
@@ -11,18 +31,23 @@ background/restart).
 **Config, not code.** Non-secret tunables are file-driven: `config/server.yaml` (models, the
 single `home` identity, timing knobs, voice lines) and `config/device.yaml` (board ip/port +
 audio `fs`/`hold_ms` + firmware wifi/backoff/watchdog); the system prompt is
-`prompts/system.txt`; the state contract (colours/reverts/watchdog) is `server/state.py`.
+`prompts/system.txt`; the state contract (colours/reverts/watchdog) is `server/states.py`.
 Secrets stay in `.env` (API keys). Edit and **restart** the server to apply.
 
 ## A turn, end to end
 ```
-K2 press → (board latches) → server BTNGET poll → _button_converse
-  → _listen_fast:  board 'go' beep → REC from t0 → capture until silence/stop
-                   → downmix mono → NORMALIZE (mic is quiet) → Whisper (language=en)
-  → _respond → _claude:  Claude Haiku + tools loop (ring = amber 'thinking', orange 'tool')
-  → _speak:  OpenAI gpt-4o-mini-tts → stream to board (ring = violet reactive)
+K2 press → (board latches) → BTNGET poll (buttons.ButtonWatcher.tick)
+  → buttons.talk
+     → turns.listen_ptt:   board 'go' beep → REC from t0 → capture until silence/stop
+                           → downmix mono → NORMALIZE (mic is quiet) → Whisper (language=en)
+     → turns.respond
+          → brain.reply:            Claude + tool loop (ring amber 'thinking', orange 'tool')
+          → turns.speak_streaming:  OpenAI TTS → stream to board (ring violet reactive)
+          → turns.play_pending:     any speak_text clip the turn queued
   → ring back to idle
 ```
+The whole turn runs under one device lease (`floor.claim(SPEECH)`), so nothing — a timer, the
+call loop, a typed message — can interleave with it on the single I2S bus.
 
 ## Models / providers (all via `.env` keys)
 - **LLM = Claude `claude-haiku-4-5-20251001`** — the *fastest* model we measured (Haiku 1.0 s <
@@ -30,14 +55,18 @@ K2 press → (board latches) → server BTNGET poll → _button_converse
   the current pick purely on speed. (Set via the `models.llm` key in `config/server.yaml`.)
 - **STT = OpenAI `whisper-1`**, `language="en"`, on **normalized** audio. (Tested: whisper-1 beat
   gpt-4o-transcribe on this far-field mic. The mic being *quiet* was the real problem — hence
-  normalization, done in `_transcribe`.)
+  normalization, in `server/audio/stt.py`.)
 - **TTS = OpenAI `gpt-4o-mini-tts`** (voice "nova"), with an adaptive delivery cue per reply.
-  **Sentence-streamed** (`_speak_streaming`): the first sentence is spoken as soon as its audio is
+  **Sentence-streamed** (`turns.speak_streaming`): the first sentence is spoken as soon as its audio is
   ready while the rest is still generating, so time-to-first-word ≈ one short TTS call, not the whole
   reply. Two clips (head + remainder) so there's at most one short gap (the board pre-buffers ~0.4 s
   per playback). Barge-in / hang-up stop between the clips.
+- **Bounded conversation:** the transcript keeps the last `models.history_turns` turns (default 20).
+  It used to grow for the life of the process, so a long session paid steadily rising cost and
+  latency and would eventually be rejected outright. Trimming happens in whole turns, so the
+  transcript always starts with a user message and roles stay strictly alternating.
 - **Fast-fail on a bad uplink:** the Anthropic/OpenAI clients use explicit `timeout` + `max_retries=1`,
-  and `_claude` catches `anthropic.APIError` to speak "I can't reach the network right now" instead of
+  and `brain.reply` catches `anthropic.APIError` to speak "I can't reach the network right now" instead of
   hanging ~60 s on SDK retries (that dead turn is not saved to memory).
 - **Also available:** Gemini Live "ears" (`server/gemini_ears.py`, used for the orb/call mode; accurate
   but slower session setup — we use Whisper for buttons) and Gemini multilingual TTS (`speak_text`).
@@ -52,69 +81,99 @@ K2 press → (board latches) → server BTNGET poll → _button_converse
 | `set_volume` / `chime` | Speaker volume / beep |
 | `set_timer` / `set_alarm` / `set_reminder` / `list_alerts` / `cancel_alert` | Scheduler (persisted to `alerts.json`; re-armed on restart) |
 | `speak_text` | Multilingual voice via Gemini TTS (slow — non-English only) |
-| `play_music` / `search_music_library` / `play_playlist` / `music_control` / `add_to_library` | Local music library (`server/musiclib.py`): search it, play a song or a shuffled playlist, next/pause/resume/stop, and download new songs (yt-dlp; the last is availability-gated when yt-dlp is missing) |
+| `play_music` / `search_music_library` / `play_playlist` / `music_control` / `add_to_library` | Local music library (`server/music/`): search it, play a song or a shuffled playlist, next/pause/resume/stop, and download new songs (yt-dlp; the last is availability-gated when yt-dlp is missing) |
 | `end_call` | Hang up the current hands-free call |
 | `web_search` | Anthropic native web search (has `allowed_callers:["direct"]` so Haiku can use it) |
 
 Add a tool as a **class** in `server/tools/` (`info`, `web`, `music`, `device`, `speech`,
 `alerts`, `call`): subclass `Tool`, set `name` + `schema` (use `tool_schema(...)`), implement
 `run(inp) -> str`, take any collaborator you need as a constructor argument, and add it to the
-group's factory. `server/app.py` builds one `ToolRegistry` from those factories: Claude gets the
+group's factory. `Aria._tools()` builds one `ToolRegistry` from those factories: Claude gets the
 availability-gated list from `tools.schemas()` and `tools.dispatch(name, inp)` routes each call —
 returning an honest sentence for an unknown name, an unavailable tool (missing optional dep) or a
 handler that raises. Override `available()` for an optional dependency. The keyless data sources
 behind the info tools are in `server/tools/sources/`. **Restart the server** after any change.
 
 ## Ring/feedback the server drives
-The state machine is one contract (`server/state.py`) shared by server, browser, and firmware
+The state machine is one contract (`server/states.py`) shared by server, browser, and firmware
 (see below); the server drives it and forwards board-visible states to the device ring.
 - Forwards logical state to the board (`set_state` / `set_state_threadsafe` → `STATE …`) for
   `idle/thinking/tool/connecting/ready/success/error/disconnecting` (listening/speaking/music are
   board-driven reactive gradients, so the server never forwards them).
-- **Orange-on-tool-call**: the `_claude` loop sets `STATE tool` (orange) while a tool runs, back to
+- **Orange-on-tool-call**: `brain.reply` sets `STATE tool` (orange) while a tool runs, back to
   `thinking` (amber) after.
+- **Watchdog:** a state that outlives its per-state limit is forced back to idle by the
+  telemetry loop, so a turn that died on the WiFi can't leave the caption stuck.
 - **Sound + colour feedback:** "go" beep on listen, reactive waves, and a low tone + red blink when
   it didn't catch you.
 
-## Button loop
-`_button_loop` polls `BTNGET` every 0.25 s **only while idle** (half-duplex) and reflects each press on
-the dashboard with a labelled `info` toast (what the button just did):
+## Button loop (`server/buttons.py`)
+`ButtonWatcher` polls `BTNGET` **only while idle** (half-duplex) — every 0.25 s just after activity,
+easing to 0.8 s when nothing is happening, since presses are latched on the board and can't be
+missed. Each press is reflected on the dashboard as a labelled `info` toast:
 - `k1` / `k3` → "🔉/🔊 volume → N%" (already applied on-board; `BTNGET` returns the current `vol`).
-- `k2` (tap) → "🎤 Talk" + `_button_converse` (one talk turn).
-- `call` (K2 held ~0.7 s) → `_start_call()` → the **call loop** (`_call_loop`) runs listen→reply→repeat.
-- `boot` → `_button_reset` (clear memory + confirm tone + green ring).
+- `k2` (tap) → "🎤 Talk" + `buttons.talk()` (one turn).
+- `call` (K2 held ~0.7 s) → `call.start()` → the call loop runs listen→reply→repeat.
+- `boot` → `buttons.new_conversation()` (clear memory + confirm tone + green ring).
+- **anything, while an alert is sounding** → dismiss it, and *only* that.
 
-**Call mode from the device.** `_start_call`/`_end_call` are shared by the orb (`/api/call/*`) and the
-device. A **K2 hold during a call hangs up instantly** — the same teardown as the dashboard End-call
-button: during a listen turn the board closes the mic stream and `gemini_ears.listen`'s reader runs
-`_device_hangup_check` (a single BTNGET → `"call"`) which fires `_end_call()` right away instead of
-waiting for Gemini's VAD to commit; between turns / during a reply, `_call_loop` catches the `"call"`
-latch (`_call_hangup_pending`) and calls `_end_call()`. Every start/stop emits a `call` WS event so the browser orb mirrors the state
-(shows the "In call" badge + pulsing halo, locks the composer). **Gotcha fixed:** `_button_reset` and the
-`_button_converse` "didn't catch" branch now return `_ui_state` to `idle` after their success/error ring —
-otherwise the idle-gated poll loop wedged and no further presses (incl. talk) were ever read.
+Two rules worth knowing, both of which were bugs first:
+- **The poll gate must be released.** The loop only reads presses while the state is `idle`, so the
+  short `error`/`success` confirmation rings are cleared once they've played (`_settle`) — otherwise
+  the loop wedged and no further press, talk included, was ever read.
+- **A phantom press is swallowed.** Closing the mic socket at the end of a call or recording looks
+  exactly like a K2 press to the firmware, so `call.swallowing()` marks that window and the watcher
+  consumes one press inside it. Without it the orb starts speaking on its own after every call.
 
-## Useful HTTP endpoints
-| Method · path | Use |
-|---|---|
-| `GET /` | dashboard UI (`web/index.html`, with the state contract injected as `window.__STATES__`) |
-| `GET /api/states` | the state contract as JSON (same data the browser gets) |
-| `WS /ws` | live events (state, level, you, reply, info, error, mood) |
-| `POST /api/ask` `{text}` | one text turn (LLM + speak) — handy for testing without the mic |
-| `POST /api/converse` | one voice turn (listen + respond) |
-| `POST /api/reset_memory` | clear conversation memory |
-| `POST /api/led` `/api/tone` `/api/vol` `/api/gain` | direct board controls |
-| `GET /api/board/{status\|scan\|rtc}` | board telemetry |
-| `POST /api/call/start` · `/api/call/end` | hands-free continuous call mode (Gemini ears) |
+**Call mode from the device.** `call.start()`/`call.end()` are shared by the orb (`/api/call/*`) and
+the device, so both get the same teardown. A **K2 hold during a call hangs up instantly**: mid-listen,
+the mic reader runs `call.device_hangup_check` (one BTNGET → `"call"`) and ends the call right away
+rather than waiting for the VAD to commit; between turns or during a reply, the loop catches the
+latch via `call.hangup_pending()`. The `end_call` **tool** is the fourth way — it asks for a hang-up so
+the spoken sign-off is heard first. Every start/stop emits a `call` WS event, so the orb mirrors the
+state (badge, pulsing halo, locked composer).
+
+## HTTP + WebSocket surface
+One router per area (`server/api/<file>.py`), which is also how to find a route:
+
+| Router | Method · path | Use |
+|---|---|---|
+| `pages` | `GET /` · `GET /api/states` | the dashboard UI (state contract injected as `window.__STATES__`) · that contract as JSON |
+| `ws` | `WS /ws` | live events (state, level, you, reply, info, error, mood, status, rtc, alerts, nowplaying); a new connection is replayed the current truth |
+| `voice` | `POST /api/ask` `{text}` | one text turn (LLM + speak) — handy for testing without the mic |
+| | `POST /api/say` `{text}` | speak a line verbatim, no LLM |
+| | `POST /api/converse` · `/api/stop_listening` | one voice turn · end the current listen early |
+| | `POST /api/play_audio?ext=` | play an uploaded clip (raw bytes) through the board |
+| | `POST /api/reset_memory` | clear the conversation |
+| `calls` | `POST /api/call/start` · `/api/call/end` | hands-free call mode |
+| `board` | `GET /api/board/{status\|scan\|rtc}` | board telemetry |
+| | `POST /api/led` `/api/tone` `/api/vol` `/api/gain` | direct board controls |
+| `music` | `GET /api/music` · `/api/music/library` · `/api/music/artwork` | now-playing · the catalogue · embedded cover art |
+| | `POST /api/music/play` `/play_all` `/download` | play a track · play/shuffle everything · fetch a new song |
+| | `POST /api/music/{action}` | start · next · previous · pause · resume · stop · shuffle · repeat |
+| `devices` | `GET /api/devices` · `POST /api/select` | the picker (WiFi board + any USB ESP32) · point control at one |
+| | `POST /api/connect` · `/api/disconnect` | adopt + greet · sign off and stand down |
+| `alerts` | `GET /api/alerts` · `POST /api/alerts/dismiss` `/snooze` `/{id}/cancel` | the timer panel |
+
+Anything that produces audio claims the device floor first, so it can't talk over a call or a
+track — and a stop stays scoped to that one activity.
 
 ## Key internals (where to look)
-- Models / `home` identity / timing — `config/server.yaml`; system prompt — `prompts/system.txt`;
-  tool schemas — one per class in `server/tools/*.py`
-- `_claude` (in `server/app.py`) — LLM + tool loop (`[CLAUDE]`/`[TIMING]` traces are gated behind
-  `ARIA_DEBUG=1` / `config/server.yaml` `debug`, off by default)
-- `_listen_fast` / `_transcribe` (in `server/app.py`) — press-to-talk capture + normalize + Whisper
-- `server/state.py` — the UI state contract (server + browser + generated firmware fragment)
-- `server/boardctl.py` — serialized TCP client to the board (`_LOCK`; `rec_ptt`, `play_wav`, `cmd`, …);
-  reads the board target from `config/device.yaml`
-- `firmware/wifi_config.py` — board WiFi SSID/PASSWORD (deployed to the board)
-- `.env` — `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GOOGLE_API_KEY`
+- **What exists and how it's wired** — `server/aria.py` (start here)
+- **A route** — `server/api/<area>.py`; each is a `router(aria)` closed over the services it uses
+- **The LLM loop + conversation memory** — `server/brain/llm.py` (`[CLAUDE]`/`[TIMING]` traces are
+  gated behind `ARIA_DEBUG=1` / `config/server.yaml` `debug`, off by default)
+- **A turn** (listen → think → speak, and the two listening modes) — `server/brain/turn.py`
+- **Press-to-talk capture** — `server/device/recorder.py` + `server/device/vad.py`; transcription,
+  normalization and the silence filter — `server/audio/stt.py`
+- **The UI state contract** (server + browser + generated firmware fragment) — `server/states.py`
+- **Serialized TCP to the board** — `server/device/client.py` (one lock; `command`, `probe`,
+  `play_wav`, `stream_pcm`, `session`); the target comes from `config/device.yaml`
+- **Config / secrets** — `config/*.yaml`, `prompts/system.txt`, `firmware/wifi_config.py` (board
+  WiFi, deployed to the device), `.env` (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GOOGLE_API_KEY`)
+
+## Tests
+`make test` runs the whole suite (stdlib `unittest`, no hardware, no network): the tool classes and
+registry, the LLM loop against a scripted client, both listening modes, the call's four hang-up
+paths, the two background loops, the HTTP/WS surface over a per-test `Aria`, and a contract gate that
+fails if `server/states.py` and the generated firmware fragment disagree.

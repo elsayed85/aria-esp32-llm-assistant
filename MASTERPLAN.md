@@ -33,7 +33,7 @@ the server; the laptop is not in the loop once the server runs elsewhere.
 
 - **Device = reliable voice terminal.** On button/wake: record → send to server →
   play reply. Owns its LED ring animation for instant feedback.
-- **Server = your own brain, headless.** Your existing `dashboard.py` pipeline,
+- **Server = your own brain, headless.** Your existing `server/` pipeline,
   refactored to run as a background service with no browser required. Runs on the
   **Mac now** → redeploys unchanged to a **Raspberry Pi / mini-PC / cloud VM later.**
 - **Trigger:** the board stays passive (keeps today's serialized-hub model). Add a

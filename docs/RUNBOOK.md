@@ -30,18 +30,19 @@
   ./.venv/bin/mpremote connect /dev/cu.usbmodem101 fs cp firmware/states_gen.py :states_gen.py
   ./.venv/bin/mpremote connect /dev/cu.usbmodem101 reset
   ```
-- **Server** (`config/*.yaml`, `server/app.py`, tools, models) → **restart** the process:
+- **Server** (`config/*.yaml`, anything under `server/`, tools, models) → **restart** the process:
   ```bash
   pkill -f "python -m server"; sleep 1
   nohup ./.venv/bin/python -u -m server > /tmp/aria_dashboard.log 2>&1 &
   ```
-- After changing a state in `server/state.py`, run `make check-states` to regenerate the firmware
-  fragment (then `make deploy`). `make test` runs the stdlib smoke tests as a quick safety net.
+- After changing a state in `server/states.py`, run `make check-states` to regenerate the firmware
+  fragment (then `make deploy`). `make test` runs the whole test suite (no hardware needed) — the
+  contract gate in it fails if the two ever disagree.
 
 ## Health checks
 ```bash
 ls /dev/cu.usbmodem*                                   # is the board data-cabled?
-./.venv/bin/python -c "import json; from server import boardctl; print(json.loads(boardctl.cmd('STATUS')))"   # ip/rssi/uptime
+curl -s localhost:8000/api/board/status                 # ip/rssi/uptime (via the server)
 curl -s localhost:8000/ >/dev/null && echo "server up"
 grep -E "\[CLAUDE\]|\[TIMING\]" /tmp/aria_dashboard.log | tail   # turn latency (needs ARIA_DEBUG=1)
 ```
@@ -60,9 +61,17 @@ grep -E "\[CLAUDE\]|\[TIMING\]" /tmp/aria_dashboard.log | tail   # turn latency 
 **"(didn't catch that)" / bad transcription**
 - Root cause was the **quiet mic** + **no timing cue**. Fixes are in place: a **"go" beep** (talk
   *after* it), capture-from-first-word, and **digital normalization** before Whisper. If it recurs:
-  raise `es7210_init(...)` gain (max ~14) and/or re-check normalization in `_transcribe`. Diagnose by
-  recording + playing back: `boardctl.rec_wav(4,'/tmp/m.wav')` then analyze RMS/peak — peak should be
-  a healthy fraction of full-scale, not ~7%.
+  raise `es7210_init(...)` gain (max ~14) and/or re-check normalization in `server/audio/stt.py`.
+  Diagnose by recording and playing back:
+  ```bash
+  ./.venv/bin/python -c "
+  from server.config import cfg
+  from server.device import BoardClient, BoardRecorder
+  b = BoardClient(cfg.device.board_ip, cfg.device.board_port, cfg.device.fs)
+  print(BoardRecorder(b).record_fixed(4, '/tmp/m.wav'))"      # 4 s, no endpointing
+  ```
+  Then play it back (`POST /api/play_audio`, or any player) and check RMS/peak — peak should be a
+  healthy fraction of full-scale, not ~7%.
 
 **Turns are very slow (30-70 s)**
 - Almost always **the Mac has no/poor internet** (API retries). Check the Mac's WiFi has internet.
@@ -91,25 +100,25 @@ grep -E "\[CLAUDE\]|\[TIMING\]" /tmp/aria_dashboard.log | tail   # turn latency 
 - The server (`python -m server`) is long-running — you must **restart** it
   (`pkill -f "python -m server"` then relaunch). This also applies to `config/*.yaml` edits.
 
-## Files
+## Files you touch while operating it
+The full layout is the tree in the [top-level README](../README.md#project-structure) (one copy,
+not repeated here). These are the ones that matter on a bad evening:
+
 | File | Role |
 |---|---|
-| `firmware/voice_server.py` | device firmware (deployed as `:main.py`) |
-| `firmware/states_gen.py` | generated ring contract (`make check-states`) — deployed alongside `main.py` |
-| `server/` | the brain (FastAPI package): `app.py`, `config.py`, `state.py`, `musiclib.py`, `tools/`, … |
-| `web/index.html` + `web/assets/{styles.css,app.js}` | the single dashboard UI |
-| `server/boardctl.py` | serialized TCP client to the board (reads target from `config/device.yaml`) |
-| `server/gemini_ears.py` / `server/gemini_tts.py` | Gemini STT (orb/call) / multilingual TTS |
-| `server/tools/sources/` | keyless data sources (weather/time/holidays/trains) |
-| `config/server.yaml` / `config/device.yaml` | non-secret config: models/home/timing · board ip/port + fs/hold_ms/wifi |
+| `config/device.yaml` | board ip/port, audio `fs`/`hold_ms`, firmware wifi/backoff — **the IP lives here** |
+| `config/server.yaml` | models, the single `home` identity, timing knobs, voice lines, `debug` |
 | `prompts/system.txt` | the LLM system prompt |
-| `firmware/wifi_config.py` | board WiFi credentials (deployed to board) |
 | `.env` | ANTHROPIC / OPENAI / GOOGLE API keys |
-| `docs/` | this documentation · `MASTERPLAN.md` = roadmap |
+| `firmware/wifi_config.py` | board WiFi credentials (deployed to the board, gitignored) |
+| `firmware/voice_server.py` | device firmware (deployed as `:main.py`) |
+| `firmware/states_gen.py` | generated ring contract (`make check-states`) — deploy alongside `main.py` |
+| `alerts.json` | pending timers/alarms, re-armed on restart (delete it to clear them) |
+| `/tmp/aria_dashboard.log` | the server log, if you launched it with the `nohup` line above |
 
 ## Known cleanup / next
-- Debug prints are now behind `ARIA_DEBUG=1` (off by default); dead code (`_button_volume`,
-  `_current_mood`) removed; sentence-streaming TTS landed; alerts persist to `alerts.json`.
+- Debug prints are behind `ARIA_DEBUG=1` (off by default); sentence-streaming TTS landed; alerts
+  persist to `alerts.json`; the conversation is bounded to the last N turns (`models.history_turns`).
 - Next speed win: true streamed TTS (feed OpenAI PCM to one persistent board `PLAY`) to drop the
   ~0.4 s inter-clip gap entirely; consider mDNS/static lease for the board.
 - Roadmap (screen, camera, wake word, company tools, off-laptop deploy): see [../MASTERPLAN.md](../MASTERPLAN.md).

@@ -14,7 +14,7 @@ plan of record for getting there.
 The "same network + laptop on" requirement isn't arbitrary — it falls out of **one
 design choice: the server dials the board.**
 
-- `server/boardctl.py` opens a TCP connection **to** the board's IP (`192.168.178.117:8888`
+- `server/device/client.py` opens a TCP connection **to** the board's IP (`192.168.178.117:8888`
   from `config/device.yaml`); the board just `listen()`s on `:8888` (`firmware/voice_server.py`).
 - **Server → board** means the server must reach the board's LAN IP → **same LAN required.**
 - The board is **2.4 GHz-only MicroPython** and can't run a VPN/Tailscale, so you can't
@@ -40,7 +40,7 @@ laptop, but you're mobile.** Blocked today by:
   **list of known networks** it tries in order (home FRITZ *or* iPhone hotspot).
 - The board IP **changes** on the hotspot (Apple uses `172.20.10.x`), so the fixed
   `board_ip` in `config/device.yaml` is wrong → give the board an **mDNS name** (`aria.local`) and point
-  `boardctl` at that (`boardctl.set_target()` already exists; a 14-host subnet scan is a
+  `BoardClient` at that (`board.set_target()` already exists; a 14-host subnet scan is a
   trivial fallback).
 - On the phone: **"Maximize Compatibility" ON** so the hotspot broadcasts 2.4 GHz.
 
@@ -125,7 +125,7 @@ MicroPython; skip it.)
 |---|---|---|---|
 | **0. Reliability now** | Multi-network WiFi + reconnect-forever + WDT + mDNS (`aria.local`). **Reconnect-forever + WDT already landed** in the firmware refactor (tunables in `config/device.yaml`); multi-net + mDNS remain. Self-heals today's LAN setup and adds iPhone-hotspot mobility. Reused by everything. | ~½ day | $0 |
 | **1. WS transport spike** | Prove board↔brain over one WSS through a Cloudflare Tunnel (echo `REC`→`PLAY`). De-risks the hard part. | ~1 day | $0 (domain or free CF hostname) |
-| **2. Port the protocol** | Move `REC/PLAY/STATE/BTNGET` + streamed audio onto the persistent WS; refactor `boardctl` from "dial board" → "write to registered device." | ~1-2 days | $0 |
+| **2. Port the protocol** | Move `REC/PLAY/STATE/BTNGET` + streamed audio onto the persistent WS; refactor `BoardClient` from "dial board" → "write to registered device." | ~1-2 days | $0 |
 | **3. Deploy the brain** | Pi imaged, repo + `.env`, `systemd` service, tunnel as a service. Laptop retired. | ~½ day | Pi ~$15-60 + SD |
 | **4. Polish** | Streaming TTS, device-offline UI, auth token, dashboard-from-phone via CF Access. | ~1 day | $0 |
 
@@ -142,7 +142,7 @@ later phase reuses it.
   firmware-over-WiFi path (see [FIRMWARE.md](FIRMWARE.md)).
 - **Board WiFi is 2.4 GHz only.** iPhone hotspot → "Maximize Compatibility" ON.
 - **`audioop` is removed in Python 3.13** — the Pi/VM must run Python 3.11/3.12 (or vendor
-  `audioop-lts`). `server/boardctl.py` uses it.
+  `audioop-lts`). `server/audio/dsp.py` uses it.
 - **Board is single-connection / half-duplex** — keep access sequential; the persistent-WS
   model must respect this (one command in flight).
 - **Weak WiFi** (board RSSI ~−75/−80 today) → the reconnect/backoff + WDT matter; better AP
