@@ -1,99 +1,84 @@
-"""Shared test helpers.
+"""Shared test helpers: an isolated assistant, and its app, per test.
 
-Booting the FastAPI app runs the startup hook, which reloads persisted alerts and
-starts the telemetry + button loops. Without isolation a test run would reach for the
-real board over the network and **rewrite the live `alerts.json`**. `IsolatedApp` stubs
-both so tests stay offline and side-effect free.
+Since server/aria.py made "the assistant" constructible, a test no longer borrows the live
+objects and puts them back — it builds its own. Each one gets a fresh board client, an empty
+conversation, an alerts file in a temp dir, and no Gemini, so nothing here can reach the
+network, the board, or the real alerts.json no matter what it does.
 """
 import contextlib
 import tempfile
 from pathlib import Path
 
-from server import app as dashboard
 from server import session as sess
+from server.api import create_app
+from server.aria import Aria
+from server.config import cfg
+
+
+class StubClient:
+    """Stands in for the OpenAI / Anthropic SDK clients — nothing offline calls them."""
+
+
+def no_audio(*a, **kw):
+    """What the mic returns when there's no board: nothing heard."""
+    return {"heard": False, "dur": 0.0}
+
+
+def make_aria(**kwargs):
+    """An Aria wired for tests: stub clients, no Gemini, alerts in a temp dir."""
+    kwargs.setdefault("oai", StubClient())
+    kwargs.setdefault("claude", StubClient())
+    kwargs.setdefault("tts", None)
+    kwargs.setdefault("ears", None)      # so listening uses the board VAD path
+    kwargs.setdefault("alerts_path", Path(tempfile.mkdtemp()) / "alerts.json")
+    return Aria(cfg, **kwargs)
 
 
 @contextlib.contextmanager
-def board_streaming(activity=sess.MUSIC):
+def board_streaming(floor, activity=sess.MUSIC):
     """Simulate an activity holding the device floor mid-playback.
 
-    This is what the telemetry poller, the button watcher and the "device is busy"
-    responses actually check. Installs the lease directly rather than going through the
-    async `floor.claim()`, so synchronous tests (TestClient) can use it.
+    This is what the telemetry poller, the button watcher and the "device is busy" responses
+    actually check. The lease is installed directly rather than through the async
+    ``floor.claim()``, so synchronous tests (TestClient) can use it.
     """
     lease = sess.Lease(activity)
-    previous = dashboard.floor._lease
-    dashboard.floor._lease = lease
+    previous = floor._lease
+    floor._lease = lease
     with lease.streaming():
         try:
             yield lease
         finally:
-            dashboard.floor._lease = previous
+            floor._lease = previous
 
 
 class IsolatedApp:
-    """Mixin for TestCases that construct a TestClient or call app internals.
+    """Mixin for TestCases that drive the HTTP surface or the app's own services.
 
-    Stubs every outbound path (board TCP, mic capture, device probe, Gemini ears) and
-    redirects alert persistence at a temp file. Mix in *before* TestCase.
+    Gives each test ``self.aria`` and ``self.app``, with every outbound path stubbed: the
+    board refuses (recording its commands in ``self.board_calls``), the probe says offline,
+    and the mic hears nothing. Mix in *before* TestCase.
     """
-
-    _PATCHED = ()
-
-    board_calls = None
 
     def setUp(self):
         super().setUp()
         self._tmpdir = tempfile.TemporaryDirectory()
-        self._saved = {n: getattr(dashboard, n) for n in self._PATCHED}
-        self._saved_cmd = dashboard.board.command
-        self._saved_probe = dashboard.board.probe
-        self._saved_vad = dashboard.recorder.record_vad
-        self._saved_ptt = dashboard.recorder.record_ptt
-        self._saved_history = list(dashboard.brain.history)
         self.board_calls = []
-
-        def _dead_board(line, *a, **k):
-            self.board_calls.append(line)
-            raise ConnectionError("stubbed: no board in tests")
-
-        def _no_audio(*a, **k):
-            return {"heard": False, "dur": 0.0}
-
-        dashboard.board.command = _dead_board
-        dashboard.board.probe = lambda *a, **k: False
-        dashboard.recorder.record_vad = _no_audio
-        dashboard.recorder.record_ptt = _no_audio
-        self._saved_ears = dashboard.turns.ears
-        dashboard.turns.ears = None             # fall back to the board VAD path above
-        # Point alert persistence at a temp file and start from an empty set, so a test
-        # run can neither read nor rewrite the live alerts.json.
-        self._saved_alert_path = dashboard.scheduler.path
-        dashboard.scheduler.path = Path(self._tmpdir.name) / "alerts.json"
-        dashboard.scheduler.pending = {}
-        dashboard.scheduler.ringing = {}
-        dashboard.scheduler._seq = 0
-        dashboard.call._active = False       # no call in progress
-        dashboard.call._hangup_requested = False
-        dashboard.call.swallow_until = 0.0
-        dashboard.floor._lease = None        # nothing owns the device
-        dashboard.listen_gate.reset()
-        dashboard.brain.forget()
+        self.aria = make_aria(alerts_path=Path(self._tmpdir.name) / "alerts.json")
+        self.aria.board.command = self._dead_board
+        self.aria.board.probe = lambda *a, **kw: False
+        self.aria.recorder.record_vad = no_audio
+        self.aria.recorder.record_ptt = no_audio
+        self.app = create_app(self.aria)
 
     def tearDown(self):
-        dashboard.scheduler.path = self._saved_alert_path
-        dashboard.scheduler.pending = {}
-        dashboard.scheduler.ringing = {}
-        dashboard.turns.ears = self._saved_ears
-        dashboard.board.command = self._saved_cmd
-        dashboard.board.probe = self._saved_probe
-        dashboard.recorder.record_vad = self._saved_vad
-        dashboard.recorder.record_ptt = self._saved_ptt
-        for n, v in self._saved.items():
-            setattr(dashboard, n, v)
-        dashboard.floor._lease = None
-        dashboard.listen_gate.reset()
-        dashboard.brain.forget()
-        dashboard.brain.history.extend(self._saved_history)
         self._tmpdir.cleanup()
         super().tearDown()
+
+    def _dead_board(self, line, *a, **kw):
+        self.board_calls.append(line)
+        raise ConnectionError("stubbed: no board in tests")
+
+    def streaming(self, activity=sess.MUSIC):
+        """This test's device floor, held by ``activity``."""
+        return board_streaming(self.aria.floor, activity)

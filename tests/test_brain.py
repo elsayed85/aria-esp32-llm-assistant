@@ -309,16 +309,5 @@ class SystemPrompt(unittest.TestCase):
         self.assertIn("SYSTEM PROMPT.", c.calls[0]["system"])
 
 
-class AppWiring(unittest.TestCase):
-
-    def test_the_app_builds_a_brain_from_config(self):
-        from server import app as dashboard
-
-        self.assertIsInstance(dashboard.brain, Brain)
-        self.assertEqual(dashboard.brain.max_turns,
-                         dashboard.cfg.server.models.history_turns)
-        self.assertEqual(dashboard.brain.tz, dashboard.cfg.server.home.tz)
-
-
 if __name__ == "__main__":
     unittest.main(verbosity=2)

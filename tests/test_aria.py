@@ -66,6 +66,45 @@ class Wiring(unittest.TestCase):
         self.assertEqual(self.aria.scheduler.speak, self.aria.turns.speak)
 
 
+class FromConfig(unittest.TestCase):
+    """Every tunable reaches the object that uses it. These used to be an `AppWiring` case
+    in each service's own test file, poking the app module's globals."""
+
+    def setUp(self):
+        self.aria = build()
+
+    def test_the_brain_gets_the_model_and_the_transcript_bound(self):
+        models = cfg.server.models
+        self.assertEqual(self.aria.brain.model, models.llm)
+        self.assertEqual(self.aria.brain.max_tokens, models.llm_max_tokens)
+        self.assertEqual(self.aria.brain.tool_rounds, models.tool_rounds)
+        self.assertEqual(self.aria.brain.max_turns, models.history_turns)
+        self.assertEqual(self.aria.brain.tz, cfg.server.home.tz)
+        self.assertEqual(self.aria.brain.city, cfg.server.home.city)
+
+    def test_the_call_gets_its_limits(self):
+        self.assertEqual(self.aria.call.max_empties, cfg.server.timing.call_max_empties)
+        self.assertEqual(self.aria.call.btn_swallow, cfg.server.timing.btn_swallow)
+
+    def test_the_poller_gets_its_cadence(self):
+        self.assertEqual(self.aria.poller.period, cfg.server.timing.status_poll)
+        self.assertEqual(self.aria.poller.rtc_every, cfg.server.timing.rtc_every)
+
+    def test_the_scheduler_gets_its_ring_pattern(self):
+        self.assertEqual(self.aria.scheduler.pings, cfg.server.timing.alert_pings)
+        self.assertEqual(self.aria.scheduler.gap, cfg.server.timing.alert_gap)
+        self.assertEqual(self.aria.scheduler.tz, cfg.server.home.tz)
+
+    def test_the_board_target_comes_from_the_device_config(self):
+        self.assertEqual(self.aria.board.host, cfg.device.board_ip)
+        self.assertEqual(self.aria.board.port, cfg.device.board_port)
+        self.assertEqual(self.aria.board.fs, cfg.device.fs)
+
+    def test_the_voices_come_from_config(self):
+        self.assertEqual(self.aria.speech._voice, cfg.server.models.tts_voice)
+        self.assertEqual(self.aria.stt._model, cfg.server.models.stt)
+
+
 class Tools(unittest.TestCase):
 
     EXPECTED = {

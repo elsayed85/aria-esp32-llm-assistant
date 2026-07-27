@@ -198,21 +198,36 @@ class Gate(unittest.TestCase):
         self.assertTrue(gate.stopped)
 
 
-class AppWiring(unittest.IsolatedAsyncioTestCase):
-    """The app's own floor: check the real speech paths claim it (the B5 regression)."""
+class RoutesClaimTheFloor(unittest.IsolatedAsyncioTestCase):
+    """Was B5: several speech paths drove the board with no lease at all, so a typed
+    "say this" or a greeting fought a live call for the one I2S bus."""
 
-    async def test_every_speech_entry_point_claims_the_floor(self):
+    def routes(self):
+        """Every route body in server/api, one at a time."""
         import inspect
 
-        from server import app as dashboard
+        from server.api import ROUTERS
+
+        for module in ROUTERS:
+            # Route handlers are nested in router(aria), so each @api.<verb> block is one
+            # route. Splitting on the decorator is enough to check them individually — and
+            # it covers routes added later, which naming four functions did not.
+            for block in inspect.getsource(module).split("\n    @api.")[1:]:
+                yield module.__name__, block
+
+    async def test_every_route_that_makes_sound_claims_the_floor(self):
+        for name, block in self.routes():
+            if "turns.speak" in block or "turns.play" in block:
+                self.assertIn("floor.claim(", block,
+                              "%s: a route drives audio without claiming the floor" % name)
+
+    async def test_a_turn_owns_the_device_for_its_whole_duration(self):
+        """Including LLM time, so a typed message can't interleave with the call loop."""
+        import inspect
+
         from server.brain.turn import TurnRunner
 
-        for name in ("api_say", "api_connect", "api_disconnect", "api_play_audio"):
-            src = inspect.getsource(getattr(dashboard, name))
-            self.assertIn("floor.claim(", src,
-                          "%s drives speech without claiming the device floor" % name)
-        self.assertIn("floor.claim(", inspect.getsource(TurnRunner.respond),
-                      "a turn must own the device for its whole duration")
+        self.assertIn("floor.claim(", inspect.getsource(TurnRunner.respond))
 
     async def test_playback_helpers_take_a_lease(self):
         """So a stop is always scoped, never global."""
@@ -231,11 +246,15 @@ class AppWiring(unittest.IsolatedAsyncioTestCase):
                                  "%s.%s should take a lease" % (owner.__name__, name))
 
     async def test_no_global_interrupt_flags_remain(self):
-        from server import app as dashboard
+        """The three module-level booleans this package replaced."""
+        import importlib
 
-        for gone in ("_interrupt", "_dispatching", "_stop_listen", "_get_lock"):
-            self.assertFalse(hasattr(dashboard, gone),
-                             "%s should have been replaced by the session objects" % gone)
+        from server.api import ROUTERS
+
+        for module in (importlib.import_module("server.aria"),) + ROUTERS:
+            for gone in ("_interrupt", "_dispatching", "_stop_listen", "_get_lock"):
+                self.assertFalse(hasattr(module, gone),
+                                 "%s.%s should be gone" % (module.__name__, gone))
 
 
 if __name__ == "__main__":

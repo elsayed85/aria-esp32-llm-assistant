@@ -10,23 +10,24 @@ from pathlib import Path
 
 from starlette.testclient import TestClient
 
-from server import app as dashboard
 from server import session as sess
 from server import states
+from server.api import voice as voice_api
+from server.config import cfg
 from server.audio import scratch
 
-from tests.support import IsolatedApp, board_streaming   # absolute: discover loads these top-level
+from tests.support import IsolatedApp   # absolute: discover loads these top-level
 
 
 class ApiBase(IsolatedApp, unittest.TestCase):
 
     def setUp(self):
         super().setUp()
-        self.client = TestClient(dashboard.app)
-        self.client.__enter__()          # runs the startup hook
+        self.client = TestClient(self.app)
+        self.client.__enter__()          # runs the startup hook (aria.start)
 
     def tearDown(self):
-        self.client.__exit__(None, None, None)
+        self.client.__exit__(None, None, None)     # and the shutdown hook (aria.stop)
         super().tearDown()
 
 
@@ -62,7 +63,7 @@ class BoardTelemetry(ApiBase):
 
     def test_busy_board_reports_503_rather_than_a_fake_failure(self):
         """While music/speech owns the half-duplex board, telemetry is paused."""
-        with board_streaming():
+        with self.streaming():
             r = self.client.get("/api/board/status")
             self.assertEqual(r.status_code, 503)
             self.assertTrue(r.json()["busy"])
@@ -90,7 +91,7 @@ class DirectBoardControls(ApiBase):
 
     def test_busy_board_reports_503_instead_of_blocking_on_the_lock(self):
         """Was B13: these blocked on the TCP lock until the track ended."""
-        with board_streaming():
+        with self.streaming():
             for path, body, wire in self.ROUTES:
                 r = self.client.post(path, json=body)
                 self.assertEqual(r.status_code, 503, path)
@@ -117,18 +118,18 @@ class Devices(ApiBase):
         self.assertIn("active", d)
 
     def test_select_points_control_at_a_board_and_marks_it_connected(self):
-        orig = dashboard.board.target
+        orig = self.aria.board.target
         try:
             r = self.client.post("/api/select", json={"ip": "10.0.0.9", "port": 9999})
             self.assertEqual(r.json(), {"ok": True, "ip": "10.0.0.9", "port": 9999})
-            self.assertEqual(dashboard.board.host, "10.0.0.9")
-            self.assertTrue(dashboard.presence.connected)
+            self.assertEqual(self.aria.board.host, "10.0.0.9")
+            self.assertTrue(self.aria.presence.connected)
         finally:
-            dashboard.board.set_target(*orig)
+            self.aria.board.set_target(*orig)
 
     def test_streaming_board_is_reported_online_without_probing(self):
         """A probe would time out and could disrupt playback, so it's skipped."""
-        with board_streaming():
+        with self.streaming():
             d = self.client.get("/api/devices").json()
             self.assertTrue([x for x in d["devices"] if x["kind"] == "wifi"][0]["online"])
 
@@ -139,7 +140,7 @@ class Alerts(ApiBase):
         self.assertEqual(self.client.get("/api/alerts").json(), {"items": []})
 
     def test_pending_timer_appears(self):
-        dashboard.tools.dispatch("set_timer", {"minutes": 5, "label": "pasta"})
+        self.aria.tools.dispatch("set_timer", {"minutes": 5, "label": "pasta"})
         items = self.client.get("/api/alerts").json()["items"]
         self.assertEqual(len(items), 1)
         self.assertIn("pasta", items[0]["label"])
@@ -151,10 +152,10 @@ class Alerts(ApiBase):
         self.assertEqual(self.client.post("/api/alerts/424242/cancel").json(), {"ok": False})
 
     def test_cancel_pending_id(self):
-        dashboard.tools.dispatch("set_timer", {"minutes": 5})
-        aid = next(iter(dashboard.scheduler.pending))
+        self.aria.tools.dispatch("set_timer", {"minutes": 5})
+        aid = next(iter(self.aria.scheduler.pending))
         self.assertEqual(self.client.post("/api/alerts/%d/cancel" % aid).json(), {"ok": True})
-        self.assertEqual(dashboard.scheduler.pending, {})
+        self.assertEqual(self.aria.scheduler.pending, {})
 
     def test_snooze_with_nothing_ringing(self):
         r = self.client.post("/api/alerts/snooze", json={"minutes": 7}).json()
@@ -215,7 +216,7 @@ class PlayAudioUpload(ApiBase):
 
     def test_busy_device_is_rejected_rather_than_played_over(self):
         """Half-duplex: an upload must not stream on top of music."""
-        with board_streaming():
+        with self.streaming():
             r = self.client.post("/api/play_audio?ext=wav", content=b"RIFFxxxx")
             self.assertEqual(r.status_code, 503)
             self.assertTrue(r.json()["busy"])
@@ -233,8 +234,6 @@ class SpeechRoutes(ApiBase):
     happened, so a helper that moves again can't fail quietly.
     """
 
-    _PATCHED = ("emit", "to_board_wav")
-
     class _Convert:
         """Stands in for the afconvert call; records what it was asked to convert."""
 
@@ -251,7 +250,6 @@ class SpeechRoutes(ApiBase):
         self.played = []       # (lease, wav)
         self.events = []       # (type, data)
         self.convert = self._Convert()
-        self._saved_speak, self._saved_play = dashboard.turns.speak, dashboard.turns.play
 
         async def speak(lease, text, delivery=None):
             self.spoken.append((lease, text, delivery))
@@ -262,22 +260,26 @@ class SpeechRoutes(ApiBase):
         async def emit(kind, **data):
             self.events.append((kind, data))
 
-        dashboard.turns.speak = speak
-        dashboard.turns.play = play
-        dashboard.emit = emit
-        dashboard.to_board_wav = self.convert
-        # A reachable board: the greeting chimes before it speaks, and IsolatedApp's
-        # board raises, which would abort the route before any speech.
-        dashboard.board.command = lambda line, *a, **k: self.board_calls.append(line) or "OK"
+        self.aria.turns.speak = speak
+        self.aria.turns.play = play
+        self.aria.bus.emit = emit
+        # afconvert is looked up on the router module at call time
+        self._saved_convert = voice_api.to_board_wav
+        voice_api.to_board_wav = self.convert
+        # A reachable board: the greeting chimes before it speaks, and IsolatedApp's board
+        # raises, which would abort the route before any speech.
+        self.aria.board.command = lambda line, *a, **k: self.board_calls.append(line) or "OK"
 
     def tearDown(self):
-        dashboard.turns.speak = self._saved_speak
-        dashboard.turns.play = self._saved_play
+        voice_api.to_board_wav = self._saved_convert
         super().tearDown()
 
     @property
     def errors(self):
         return [d.get("msg") for kind, d in self.events if kind == "error"]
+
+    def leases(self):
+        return [lease for lease, *_ in self.spoken] + [lease for lease, _ in self.played]
 
     def test_say_speaks_the_typed_text(self):
         r = self.client.post("/api/say", json={"text": "hello there"})
@@ -293,13 +295,13 @@ class SpeechRoutes(ApiBase):
         self.client.post("/api/connect")
         self.assertIn("TONE 880 130", self.board_calls)
         self.assertEqual(self.spoken[0][1:],
-                         (dashboard.CONNECT_LINE, "bright and welcoming"))
+                         (cfg.server.voice.connect_line, "bright and welcoming"))
         self.assertEqual(self.errors, [])
 
     def test_disconnect_signs_off_before_the_falling_chime(self):
         self.client.post("/api/disconnect")
         self.assertEqual(self.spoken[0][1:],
-                         (dashboard.DISCONNECT_LINE, "soft and calm"))
+                         (cfg.server.voice.disconnect_line, "soft and calm"))
         self.assertIn("TONE 523 150", self.board_calls)
         self.assertEqual(self.errors, [])
 
@@ -315,6 +317,13 @@ class SpeechRoutes(ApiBase):
     def test_upload_plays_under_the_upload_lease(self):
         self.client.post("/api/play_audio?ext=wav", content=b"RIFFxxxx")
         self.assertEqual(self.played[0][0].activity, sess.UPLOAD)
+
+    def test_the_greetings_hold_the_speech_lease_too(self):
+        """Was B5: a greeting spoken with no lease fought a live call for the one I2S bus."""
+        for path in ("/api/connect", "/api/disconnect"):
+            self.spoken, self.played = [], []
+            self.client.post(path)
+            self.assertEqual([lease.activity for lease in self.leases()], [sess.SPEECH], path)
 
 
 class ScratchFiles(unittest.TestCase):
@@ -363,10 +372,10 @@ class ExtensionSanitising(unittest.TestCase):
 class Memory(ApiBase):
 
     def test_reset_clears_conversation_history(self):
-        dashboard.brain.history.extend([{"role": "user", "content": "x"},
+        self.aria.brain.history.extend([{"role": "user", "content": "x"},
                                         {"role": "assistant", "content": "y"}])
         self.assertEqual(self.client.post("/api/reset_memory").json(), {"ok": True})
-        self.assertEqual(dashboard.brain.history, [])
+        self.assertEqual(self.aria.brain.history, [])
 
 
 class Converse(ApiBase):
@@ -376,11 +385,11 @@ class Converse(ApiBase):
         r = self.client.post("/api/converse")
         self.assertEqual(r.status_code, 200)
         self.assertEqual(r.json(), {"text": "", "reply": ""})
-        self.assertEqual(dashboard.state.current(), "idle")
+        self.assertEqual(self.aria.states.current(), "idle")
 
     def test_stop_listening_opens_the_gate(self):
         self.assertEqual(self.client.post("/api/stop_listening").json(), {"ok": True})
-        self.assertTrue(dashboard.listen_gate.stopped)
+        self.assertTrue(self.aria.listen_gate.stopped)
 
 
 class WebSocketReplay(ApiBase):
@@ -407,30 +416,30 @@ class WebSocketReplay(ApiBase):
     def test_replays_info_and_current_state(self):
         with self.client.websocket_connect("/ws") as ws:
             seen = self._drain_until(ws, "info", "state")
-            self.assertEqual(seen["state"]["state"], dashboard.state.current())
+            self.assertEqual(seen["state"]["state"], self.aria.states.current())
 
     def test_replays_pending_alerts(self):
-        dashboard.tools.dispatch("set_timer", {"minutes": 5, "label": "pasta"})
+        self.aria.tools.dispatch("set_timer", {"minutes": 5, "label": "pasta"})
         with self.client.websocket_connect("/ws") as ws:
             seen = self._drain_until(ws, "alerts")
             self.assertEqual(len(seen["alerts"]["items"]), 1)
 
     def test_replays_the_call_flag_when_in_a_call(self):
-        dashboard.call._active = True
+        self.aria.call._active = True
         try:
             with self.client.websocket_connect("/ws") as ws:
                 self.assertTrue(self._drain_until(ws, "call")["call"]["active"])
         finally:
-            dashboard.call._active = False
+            self.aria.call._active = False
 
     def test_replays_now_playing_when_a_track_is_loaded(self):
-        dashboard.player.current = ("/nope/missing.mp3", "Missing Song")
+        self.aria.player.current = ("/nope/missing.mp3", "Missing Song")
         try:
             with self.client.websocket_connect("/ws") as ws:
                 seen = self._drain_until(ws, "nowplaying", "nowprogress")
                 self.assertEqual(seen["nowplaying"]["track"], "Missing Song")
         finally:
-            dashboard.player.current = None
+            self.aria.player.current = None
 
     def test_every_replayed_frame_carries_a_type_and_timestamp(self):
         with self.client.websocket_connect("/ws") as ws:

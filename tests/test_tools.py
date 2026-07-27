@@ -1,15 +1,15 @@
-"""The Tool contract, the registry, and the handlers that don't need hardware.
+"""The Tool contract, the registry, and every tool's own behaviour.
 
-A tool is one class carrying its own name, schema and handler, and a registry is an
-object — so most of this runs with fakes and never imports the app. The tests that still
-reach into `dashboard` are the handlers that haven't moved out of it yet.
+A tool is one class carrying its own name, schema and handler, and a registry is an object,
+so all of this runs against stubs — no app, no board, no event loop. Which tools the
+assistant actually registers is a question about the container, and lives in test_aria.py.
 """
 import contextlib
 import io
 import json
 import unittest
 
-from server import app as dashboard
+from server.config import cfg
 from server.device.presence import DevicePresence
 from server.tools import (ChimeTool, EndCallTool, FunctionTool, ServerTool, SpeakTextTool,
                           Tool, ToolRegistry, alert_tools, clamp_int, device_tools,
@@ -180,38 +180,6 @@ class Availability(unittest.TestCase):
         self.assertEqual(len(reg.schemas()), 1)
 
 
-class AppRegistry(unittest.TestCase):
-    """Guards against a tool silently disappearing during the refactor."""
-
-    EXPECTED = {
-        "get_weather", "get_time", "get_holidays", "get_trains", "web_search",
-        "search_music_library", "play_music", "play_playlist", "music_control",
-        "set_light", "set_brightness", "set_volume", "chime", "speak_text",
-        "set_timer", "set_alarm", "set_reminder", "list_alerts", "cancel_alert",
-        "end_call",
-    }
-
-    def test_every_expected_tool_is_registered(self):
-        self.assertTrue(self.EXPECTED <= set(dashboard.tools.names()))
-
-    def test_every_tool_is_a_tool(self):
-        for t in dashboard.tools:
-            self.assertIsInstance(t, Tool)
-
-    def test_schema_name_matches_the_dispatch_name(self):
-        for t in dashboard.tools:
-            self.assertEqual(t.schema.get("name"), t.name)
-
-    def test_client_schemas_declare_a_description_and_an_input_schema(self):
-        for t in dashboard.tools:
-            if t.kind == "client":
-                self.assertIn("input_schema", t.schema, "%s lacks input_schema" % t.name)
-                self.assertIn("description", t.schema, "%s lacks description" % t.name)
-
-    def test_schemas_are_json_serialisable(self):
-        json.dumps(dashboard.tools.schemas())      # this is what goes over the wire
-
-
 class KeylessInfoTools(unittest.TestCase):
     """The four info tools and the home identity they default to."""
 
@@ -220,7 +188,7 @@ class KeylessInfoTools(unittest.TestCase):
             self.assertIn(k, places.HOME)
 
     def test_home_comes_from_config(self):
-        self.assertEqual(places.HOME["label"], dashboard.cfg.server.home.label)
+        self.assertEqual(places.HOME["label"], cfg.server.home.label)
 
     def test_no_location_means_home(self):
         self.assertEqual(places.place(None), (places.HOME, None))

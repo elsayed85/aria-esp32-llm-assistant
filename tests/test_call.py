@@ -353,29 +353,5 @@ class PhantomPress(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(call.swallowing())
 
 
-class AppWiring(unittest.IsolatedAsyncioTestCase):
-
-    async def test_the_app_builds_a_call_session_from_config(self):
-        from server import app as dashboard
-
-        self.assertIsInstance(dashboard.call, CallSession)
-        self.assertEqual(dashboard.call.max_empties,
-                         dashboard.cfg.server.timing.call_max_empties)
-        self.assertEqual(dashboard.call.btn_swallow,
-                         dashboard.cfg.server.timing.btn_swallow)
-
-    async def test_the_player_and_turns_ask_the_call_session(self):
-        """Both need to know about a live call; neither may own that state."""
-        from server import app as dashboard
-
-        self.assertFalse(dashboard.player._in_call())
-        dashboard.call._active = True
-        try:
-            self.assertTrue(dashboard.player._in_call())
-            self.assertTrue(dashboard.turns._in_call())
-        finally:
-            dashboard.call._active = False
-
-
 if __name__ == "__main__":
     unittest.main(verbosity=2)
