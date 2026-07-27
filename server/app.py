@@ -11,9 +11,7 @@ import asyncio
 import datetime
 import glob
 import json
-import random
 import re
-import socket
 import subprocess
 import time
 import anthropic
@@ -30,11 +28,12 @@ from server.bus import EventBus
 from server.states import StateMachine
 from server import tools as tool_registry   # one tool registry + dispatcher
 from server.tools import Tool
-from server.audio.dsp import normalize_pcm, wav_levels, wav_pcm
+from server.audio.dsp import wav_levels
 from server.audio.scratch import discard, safe_ext, scratch
 from server.audio.stt import Transcriber
 from server.audio.tts import Speech
 from server.music.library import MusicLibrary
+from server.music.player import MusicPlayer
 from server import session as sess
 from server.session import DeviceFloor, ListenGate
 
@@ -84,28 +83,43 @@ from server.tools.defs import (SEARCH_MUSIC_TOOL, PLAY_MUSIC_TOOL, PLAY_PLAYLIST
 CONNECT_LINE = cfg.server.voice.connect_line
 DISCONNECT_LINE = cfg.server.voice.disconnect_line
 
-# Audio + library services. These own no app runtime state, so they are plain
-# collaborators the pipeline calls into (the Aria container takes over building them in
-# the final step). Optional deps degrade inside them: `library.can_download` reflects
-# yt-dlp, `library.tags.available` reflects mutagen.
-board = BoardClient(cfg.device.board_ip, cfg.device.board_port, cfg.device.fs)
-recorder = BoardRecorder(board)
-stt = Transcriber(oai, STT_MODEL, STT_LANGUAGE)
-speech = Speech(oai, TTS_MODEL, VOICE, DEFAULT_DELIVERY)
-library = MusicLibrary()
-
-
-# The tool list handed to Claude is now tool_registry.schemas() (availability-gated);
-# device/music/scheduler/speech tools are registered near the bottom of this file,
-# info + web tools register themselves in server/tools/.
-history = []          # Claude conversation memory
-bus = EventBus()      # fan-out to the connected dashboards
+# ---------------------------------------------------------------------------
+# Services, built in dependency order. Each owns its own state; nothing here
+# reaches into another's internals. (Step 10 moves this block into an Aria
+# container so it can be constructed more than once, e.g. per test.)
+# ---------------------------------------------------------------------------
+bus = EventBus()              # fan-out to the connected dashboards
 # Logical UI state + its whole contract (names, colours, captions, board-forward,
 # auto-revert, watchdog limits) live in server/states.py — the single source of truth
 # shared with the browser (window.__STATES__) and the firmware.
 state = StateMachine()
 set_state = state.set                        # await this from the event loop
 set_state_threadsafe = state.set_threadsafe  # call this from a worker thread
+# Device ownership + the two stop signals (server/session.py). `floor` serialises every
+# activity that drives the half-duplex board and makes a stop SCOPED (silencing a timer
+# no longer kills unrelated music); `listen_gate` ends the current listening turn.
+floor = DeviceFloor()
+listen_gate = ListenGate()
+
+board = BoardClient(cfg.device.board_ip, cfg.device.board_port, cfg.device.fs)
+recorder = BoardRecorder(board)
+# Optional deps degrade inside these: `library.can_download` reflects yt-dlp,
+# `library.tags.available` reflects mutagen.
+stt = Transcriber(oai, STT_MODEL, STT_LANGUAGE)
+speech = Speech(oai, TTS_MODEL, VOICE, DEFAULT_DELIVERY)
+library = MusicLibrary()
+# `in_call` is injected because call state belongs to the call loop, not the player: it
+# must not resume into a live call between that call's turns.
+player = MusicPlayer(board, library, bus, state, floor, in_call=lambda: _call_active)
+
+
+# ---------------------------------------------------------------------------
+# Runtime state still owned by this module (each moves out in a later step).
+# ---------------------------------------------------------------------------
+# The tool list handed to Claude is tool_registry.schemas() (availability-gated);
+# device/music/scheduler/speech tools are registered near the bottom of this file,
+# info + web tools register themselves in server/tools/.
+history = []          # Claude conversation memory
 # "connected" = session intent: a device has been selected/adopted (the browser handshake,
 # /api/select, or _ensure_connected). "online" = last OBSERVED reachability, updated
 # whenever we actually talk to the board. They are separate because a user-driven
@@ -129,11 +143,6 @@ _ALERTS_FILE = ROOT / "alerts.json"  # persist pending alerts so a restart doesn
 _ringing = {}         # aid -> {"stop": asyncio.Event, "label": str}: alerts sounding right now
 _alert_ringing = False  # any alert sounding -> a device button press dismisses it (see _button_loop)
 MAIN_LOOP = None       # captured on startup so worker threads can schedule alerts
-# Device ownership + the two stop signals live in server/session.py. `floor` serialises
-# every activity that drives the half-duplex board and makes a stop SCOPED (silencing a
-# timer no longer kills unrelated music); `listen_gate` ends the current listening turn.
-floor = DeviceFloor()
-listen_gate = ListenGate()
 _call_active = False   # continuous call loop running
 _hangup_requested = False  # end_call tool asked to hang up (after the current reply plays)
 _call_task = None
@@ -147,18 +156,6 @@ _pending_speech = None # wav queued by the speak_text tool (Gemini multilingual 
 # speaking even though the device isn't"). Best-effort — the real fix is in firmware.
 _swallow_press_until = 0.0
 BTN_SWALLOW = cfg.server.timing.btn_swallow   # seconds to swallow one phantom press after a stop
-# --- music player (background queue) ---
-_music_queue = []      # upcoming tracks: [(path, display_name), ...]
-_music_current = None  # (path, name) now playing, or None
-_music_history = []    # played tracks, for 'previous'
-_music_session = []    # everything queued this session (for repeat/loop when the queue runs dry)
-_music_task = None     # the background player asyncio.Task (None/done when stopped)
-_music_cmd = None      # one-shot control the player consumes: next/prev/stop/pause/resume
-_music_paused = False
-_music_shuffle = False
-_music_repeat = True   # keep music going when the queue empties (loop playlist / radio); Stop still stops
-_music_offset = 0      # resume byte offset into the current track's PCM
-_music_total = 1       # total PCM bytes of the current track (progress denominator)
 emit = bus.emit               # await emit(type, **data) -> every connected dashboard
 
 
@@ -241,11 +238,6 @@ NO_MUSIC = "There's no music on the device yet — drop audio files into the mus
 NO_DEVICE = "The device isn't connected right now, so I can't play it."
 
 
-def _queue_entries(tracks):
-    """Library Tracks -> the (path, display name) pairs the player queue holds."""
-    return [(str(t.path), t.name) for t in tracks]
-
-
 # ---- music tool handlers (registered into the tool registry near the bottom) ----
 # Each returns a plain string; music is queued and played after the reply, and reports
 # device availability so Claude can tell the user honestly.
@@ -266,28 +258,27 @@ def _tool_play_music(inp):
         return NO_MUSIC
     if track is None:
         return "I couldn't find that song. Available tracks: " + ", ".join(names) + "."
-    _music_enqueue(_queue_entries([track]))
-    if _music_task is not None and not _music_task.done():
+    player.enqueue([track])
+    if player.running:
         return "Added %s to the queue." % track.name
     return "Playing %s now." % track.name
 
 
 def _tool_play_playlist(inp):
-    global _music_shuffle
     if not _device_available():
         return NO_DEVICE
     tracks = library.search(inp.get("filter", ""), limit=500)
     if not tracks:
         return "I couldn't find any songs for that. The library has: " + ", ".join(library.names()) + "."
     shuffle = bool(inp.get("shuffle"))
-    _music_shuffle = shuffle
-    _music_enqueue(_queue_entries(tracks))
+    player.shuffle = shuffle
+    player.enqueue(tracks)
     return "Queued %d songs%s; starting now." % (len(tracks), " on shuffle" if shuffle else "")
 
 
 def _tool_music_control(inp):
     action = {"previous": "prev", "skip": "next"}.get(inp.get("action", ""), inp.get("action", ""))
-    return _music_signal(action)
+    return player.signal(action)
 
 
 def _tool_add_to_library(inp):
@@ -650,7 +641,7 @@ def _tool_speak_text(inp):
         return "What should I say, and in which language?"
     if not _device_available():
         return "The device isn't connected right now, so I can't play it."
-    if floor.streaming or _music_queue or _pending_speech:
+    if floor.streaming or player.queue or _pending_speech:
         return "The device is busy playing something — try again in a moment."
     try:
         raw = gemini_tts.synthesize(text, voice=inp.get("voice"), style=inp.get("style"))
@@ -851,231 +842,6 @@ async def _play_pending_speech(lease):
         discard(path)
 
 
-# ---------- music player: a background queue with live controls ----------
-# The board is half-duplex (one I2S bus), so the player takes the device floor around each
-# streaming segment: while it streams, _status_loop and _button_loop stand down. Pausing
-# releases the floor, so you can talk to the device while music is paused.
-# Controls (next/prev/pause/resume/stop/shuffle) arrive as one-shot _music_cmd
-# values — from the dashboard buttons/API or the music_control tool — and are consumed by
-# the player between chunks. On-device K2 during music closes the socket (barge-in) → we
-# stop the music so the button loop can pick up the press as a talk turn.
-def _music_state():
-    artist = title = None
-    art = False
-    if _music_current and library.tags.available:
-        try:
-            m = library.tags.read(_music_current[0])
-            artist, title, art = m["artist"], m["title"], m["has_art"]
-        except Exception:
-            pass
-    return {"track": _music_current[1] if _music_current else None,
-            "artist": artist, "title": title, "art": bool(art),
-            "queue": [n for _, n in _music_queue],
-            "paused": _music_paused, "shuffle": _music_shuffle, "repeat": _music_repeat,
-            "pos": _music_offset, "total": _music_total}
-
-
-async def _emit_nowplaying():
-    await emit("nowplaying", **_music_state())
-
-
-def _music_enqueue(items):
-    """Append [(path, name), …] to the queue (mutates in place). Returns count added.
-    Also recorded in the session so repeat/loop can refill the queue when it runs dry."""
-    _music_queue.extend(items)
-    _music_session.extend(items)
-    return len(items)
-
-
-def _music_start():
-    """Ensure the background player task is running (call from the event loop)."""
-    global _music_task
-    if _music_task is None or _music_task.done():
-        _music_task = asyncio.create_task(_music_player())
-
-
-def _music_pop():
-    """Take the next track (random if shuffle), recording the last one in history."""
-    global _music_current
-    if _music_current is not None:
-        _music_history.append(_music_current)
-        del _music_history[:-50]
-    if not _music_queue:
-        return None
-    i = random.randrange(len(_music_queue)) if _music_shuffle else 0
-    return _music_queue.pop(i)
-
-
-def _replenish(exclude=None):
-    """Keep music going when the queue runs dry (repeat on): loop the session/playlist if it
-    had more than one track, otherwise pull another library track (radio). No-op if repeat is
-    off, so playback then ends naturally. Returns True if it queued something."""
-    if not _music_repeat:
-        return False
-    before = len(_music_queue)
-    if len(_music_session) > 1:
-        _music_queue.extend(_music_session)        # loop the playlist (shuffle handled at pop)
-    else:
-        extra = library.random_other(exclude=exclude)
-        if extra:
-            _music_queue.extend(_queue_entries([extra]))
-    return len(_music_queue) > before
-
-
-def _music_signal(action):
-    """Queue a one-shot control for the player; return a short spoken-friendly string."""
-    global _music_cmd, _music_shuffle, _music_repeat
-    if action == "shuffle":
-        _music_shuffle = not _music_shuffle
-        return "Shuffle turned %s." % ("on" if _music_shuffle else "off")
-    if action == "repeat":
-        _music_repeat = not _music_repeat
-        return "Continuous play turned %s." % ("on" if _music_repeat else "off")
-    if _music_task is None or _music_task.done():
-        return "There's no music playing right now."
-    if action == "pause" and _music_paused:
-        return "It's already paused."
-    if action == "resume" and not _music_paused:
-        return "It's already playing."
-    if action not in ("next", "prev", "stop", "pause", "resume"):
-        return "I can skip, go back, pause, resume, stop, shuffle, or toggle continuous play."
-    _music_cmd = action
-    return {"next": "Skipping ahead.", "prev": "Going back a track.", "stop": "Stopped the music.",
-            "pause": "Paused.", "resume": "Resumed."}[action]
-
-
-async def _play_track(lease, pcm, levels):
-    """Stream one track with viz, honouring pause/resume/next/prev/stop. Returns the
-    outcome: 'end' (finished), 'next', 'prev', or 'stop'.
-
-    The floor is claimed around each STREAMING segment rather than for the whole track,
-    because pausing has to free the device: you can talk to it while music is paused, and
-    resuming simply waits for the floor again.
-    """
-    global _music_cmd, _music_paused, _music_offset
-    fps = 30; dt = 1.0 / fps
-    n = max(1, len(pcm))
-    _music_offset = 0
-    while _music_offset < len(pcm):
-        async with floor.claim(sess.MUSIC, lease):
-            await set_state("music")
-            with lease.streaming():
-                box = {"off": _music_offset, "stop": False}
-                play_task = asyncio.create_task(asyncio.to_thread(
-                    board.stream_pcm, pcm, _music_offset,
-                    lambda: box["stop"], lambda i: box.__setitem__("off", i)))
-                last_prog = 0.0
-                while not play_task.done():
-                    if _music_cmd in ("next", "prev", "stop", "pause") or lease.stopped:
-                        box["stop"] = True
-                        break
-                    _music_offset = box["off"]             # keep the live position visible to
-                    #                                        _music_state() so a refreshed tab /
-                    #                                        API reader sees the true pos
-                    li = min(len(levels) - 1, int(box["off"] / n * len(levels)))
-                    await emit("level", v=round(levels[li], 3))
-                    now = time.time()
-                    if now - last_prog > 0.25:             # throttle the progress bar
-                        await emit("nowprogress", pos=box["off"], total=len(pcm))
-                        last_prog = now
-                    await asyncio.sleep(dt)
-                await play_task
-                _music_offset = box["off"]
-                await emit("level", v=0)
-        cmd, _music_cmd = _music_cmd, None
-        if lease.stopped:
-            return "stop"
-        if cmd is None:
-            # streamer returned on its own: finished, or the board closed early
-            # (on-device K2 barge-in) — stop in the latter case so the user can talk.
-            return "end" if box["off"] >= len(pcm) else "stop"
-        if cmd == "pause":
-            _music_paused = True
-            # Paused = the board is FREE: the floor was released when we left the claim
-            # above, so the button + status loops resume and you can talk to the device
-            # while paused.
-            await set_state("idle")
-            await _emit_nowplaying()
-            while _music_paused and _music_cmd is None and not lease.stopped:
-                await asyncio.sleep(0.1)
-            resume_cmd, _music_cmd = _music_cmd, None
-            _music_paused = False
-            if lease.stopped:
-                return "stop"
-            if resume_cmd in ("next", "prev", "stop"):
-                return resume_cmd
-            # Resuming: don't cut into a live call, which owns the interaction even between
-            # its turns (it is listening). An in-progress reply needs no check — re-entering
-            # the claim above blocks on the floor until it finishes.
-            while _call_active and not lease.stopped:
-                await asyncio.sleep(0.1)
-            if lease.stopped:
-                return "stop"
-            await _emit_nowplaying()
-            continue
-        return cmd                                         # next / prev / stop
-    return "end"
-
-
-async def _music_player():
-    """Play through the queue, auto-advancing, until it's empty or stopped."""
-    global _music_current, _music_task, _music_paused, _music_offset, _music_total
-    # One cancel token for the whole session: the floor is claimed and released per
-    # streaming segment (see _play_track), but a stop must reach us across those gaps.
-    lease = sess.Lease(sess.MUSIC)
-    try:
-        while True:
-            nxt = _music_pop()
-            if nxt is None:
-                break
-            _music_current = nxt
-            path, name = nxt
-            # Decode into memory, then drop the scratch WAV immediately: playback streams
-            # from `pcm`, so the file only needs to exist for this load. (It used to be one
-            # shared path that /api/play_audio also wrote, which could swap a track's audio
-            # between the decode and the levels pass.)
-            wav = scratch("music")
-            try:
-                await asyncio.to_thread(subprocess.run,
-                    ["afconvert", "-f", "WAVE", "-d", "LEI16@16000", "-c", "1", path, wav],
-                    check=True)
-                pcm = await asyncio.to_thread(wav_pcm, wav)
-                pcm = await asyncio.to_thread(normalize_pcm, pcm)   # even out volume between tracks
-                levels = await asyncio.to_thread(wav_levels, wav, 30, True)
-            except Exception as e:
-                await emit("error", msg="music: %s" % e)
-                continue
-            finally:
-                discard(wav)
-            _music_total = max(1, len(pcm))
-            await emit("info", msg="♪ playing %s" % name)
-            await _emit_nowplaying()
-            # "music" is its own state, not "speaking" (that's Aria talking); _play_track
-            # sets it as each streaming segment takes the floor.
-            outcome = await _play_track(lease, pcm, levels)
-            if outcome == "stop":
-                _music_queue.clear()
-                break
-            if outcome == "prev":                          # replay the track before this one
-                prev = _music_history.pop() if _music_history else None
-                _music_queue[:0] = ([prev] if prev else []) + [(path, name)]
-            elif not _music_queue:
-                # queue ran dry (natural end or an explicit skip). Keep the music going when
-                # repeat is on — loop the playlist, or roll into another library track for a
-                # single song. If repeat is off (or nothing else exists) the loop pops None
-                # next and playback ends. This is what makes it feel like a real speaker.
-                _replenish(exclude=path)
-    finally:
-        _music_current = None
-        _music_task = None
-        _music_paused = False
-        _music_offset = 0
-        _music_total = 1
-        _music_session.clear()          # fresh session next time playback starts
-        await _emit_nowplaying()
-        await set_state("idle")
-
-
 async def _respond(text):
     """One assistant turn: Claude(+tools) → adaptive speech → any queued music.
 
@@ -1097,9 +863,9 @@ async def _respond(text):
         except Exception as e:
             await emit("error", msg="speak: %s" % e)
         await _play_pending_speech(lease)
-    if _music_queue and (_music_task is None or _music_task.done()):
+    if player.queue and not player.running:
         # Started after releasing the floor, so the player can take it for its first track.
-        _music_start()
+        player.start()
     return reply
 
 
@@ -1186,7 +952,7 @@ async def _replay(ws):
         await bus.send_one(ws, "rtc", **last_rtc)
     if _alerts or _ringing:                      # fill the timer panel right away
         await bus.send_one(ws, "alerts", items=_alerts_payload())
-    ms = _music_state()                          # re-show the media card mid-track
+    ms = player.snapshot()                       # re-show the media card mid-track
     if ms.get("track"):
         await bus.send_one(ws, "nowplaying", **ms)
         await bus.send_one(ws, "nowprogress", pos=ms["pos"], total=ms["total"])
@@ -1617,7 +1383,7 @@ async def api_call_end():
 
 @app.get("/api/music")
 async def api_music_state():
-    return _music_state()
+    return player.snapshot()
 
 
 @app.get("/api/music/library")
@@ -1628,8 +1394,9 @@ async def api_music_library():
 @app.get("/api/music/artwork")
 async def api_music_artwork():
     """Embedded cover art of the currently-playing track (or 404 for the UI placeholder)."""
-    if _music_current and library.tags.available:
-        data, mime = await asyncio.to_thread(library.tags.artwork, _music_current[0])
+    art_of = player.artwork_path()
+    if art_of and library.tags.available:
+        data, mime = await asyncio.to_thread(library.tags.artwork, art_of)
         if data:
             return Response(content=data, media_type=mime, headers={"Cache-Control": "no-store"})
     return Response(status_code=404)
@@ -1661,31 +1428,14 @@ def _ensure_connected():
         active["connected"] = True
 
 
-def _play_now(items, shuffle=None):
-    """Play `items` [(path,name),…] straight away — no AI. Replaces the queue and skips
-    the current track if one's playing, else starts the player. Used by the UI browser."""
-    global _music_cmd, _music_shuffle
-    if not items:
-        return False
-    if shuffle is not None:
-        _music_shuffle = shuffle
-    _music_queue[:] = list(items)
-    _music_session[:] = list(items)
-    if _music_task is not None and not _music_task.done():
-        _music_cmd = "next"          # stop the current track and roll into the new queue
-    else:
-        _music_start()
-    return True
-
-
 @app.post("/api/music/play")                # play one track by name, directly (no Claude)
 async def api_music_play(track: str = Body(..., embed=True)):
     _ensure_connected()
     found, names = library.match(track)
     if found is None:
         return JSONResponse({"ok": False, "error": "not found", "tracks": names}, status_code=404)
-    _play_now(_queue_entries([found]))
-    await _emit_nowplaying()
+    player.play_now([found])
+    await player.publish()
     return {"ok": True, "name": found.name}
 
 
@@ -1695,8 +1445,8 @@ async def api_music_play_all(shuffle: bool = Body(False, embed=True)):
     tracks = library.search("", 500)
     if not tracks:
         return JSONResponse({"ok": False, "error": "library empty"}, status_code=404)
-    _play_now(_queue_entries(tracks), shuffle=shuffle)
-    await _emit_nowplaying()
+    player.play_now(tracks, shuffle=shuffle)
+    await player.publish()
     return {"ok": True, "count": len(tracks), "shuffle": shuffle}
 
 
@@ -1705,14 +1455,14 @@ async def api_music(action: str):
     """Dashboard music controls — no spoken confirmation (buttons, not voice):
     start | next | previous | pause | resume | stop | shuffle."""
     if action == "start":
-        if _music_queue and (_music_task is None or _music_task.done()):
-            _music_start()
-        return {"ok": True, **_music_state()}
+        if player.queue and not player.running:
+            player.start()
+        return {"ok": True, **player.snapshot()}
     action = {"previous": "prev", "skip": "next"}.get(action, action)
-    msg = _music_signal(action)
-    await _emit_nowplaying()
+    msg = player.signal(action)
+    await player.publish()
     await emit("info", msg="♪ " + msg)
-    return {"ok": True, "msg": msg, **_music_state()}
+    return {"ok": True, "msg": msg, **player.snapshot()}
 
 
 @app.get("/api/devices")

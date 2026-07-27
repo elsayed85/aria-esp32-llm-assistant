@@ -217,12 +217,17 @@ class AppWiring(unittest.IsolatedAsyncioTestCase):
         import inspect
 
         from server import app as dashboard
+        from server.music.player import MusicPlayer
 
         for name in ("_play_with_viz", "_speak", "_speak_streaming",
-                     "_play_pending_speech", "_play_track"):
+                     "_play_pending_speech"):
             sig = inspect.signature(getattr(dashboard, name))
             self.assertEqual(list(sig.parameters)[0], "lease",
                              "%s should take a lease as its first argument" % name)
+        for name in ("_play", "_stream_segment", "_wait_while_paused"):
+            sig = inspect.signature(getattr(MusicPlayer, name))
+            self.assertEqual(list(sig.parameters)[1], "lease",
+                             "MusicPlayer.%s should take a lease" % name)
 
     async def test_no_global_interrupt_flags_remain(self):
         from server import app as dashboard

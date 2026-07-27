@@ -289,29 +289,30 @@ class DeviceReachability(unittest.TestCase):
 
 
 class MusicControlMapping(unittest.TestCase):
-    """The tool's vocabulary ('previous'/'skip') differs from the internal one."""
+    """The tool's vocabulary ('previous'/'skip') differs from the player's."""
+
+    class _Running:
+        def done(self):
+            return False
 
     def setUp(self):
-        self._task, self._cmd = dashboard._music_task, dashboard._music_cmd
-        dashboard._music_task = None
+        self.player = dashboard.player
+        self._task, self._cmd = self.player._task, self.player._cmd
+        self.player._task = None
 
     def tearDown(self):
-        dashboard._music_task, dashboard._music_cmd = self._task, self._cmd
+        self.player._task, self.player._cmd = self._task, self._cmd
 
     def test_no_player_running(self):
         self.assertEqual(dashboard._tool_music_control({"action": "next"}),
                          "There's no music playing right now.")
 
-    def test_aliases_map_onto_internal_actions(self):
-        class _Running:
-            def done(self):
-                return False
-
-        dashboard._music_task = _Running()
+    def test_aliases_map_onto_player_actions(self):
+        self.player._task = self._Running()
         for tool_action, internal in (("previous", "prev"), ("skip", "next")):
-            dashboard._music_cmd = None
+            self.player._cmd = None
             dashboard._tool_music_control({"action": tool_action})
-            self.assertEqual(dashboard._music_cmd, internal)
+            self.assertEqual(self.player._cmd, internal)
 
 
 class SpeakTextValidation(unittest.TestCase):

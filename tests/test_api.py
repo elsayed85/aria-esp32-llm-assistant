@@ -327,13 +327,13 @@ class WebSocketReplay(ApiBase):
             dashboard._call_active = False
 
     def test_replays_now_playing_when_a_track_is_loaded(self):
-        dashboard._music_current = ("/nope/missing.mp3", "Missing Song")
+        dashboard.player.current = ("/nope/missing.mp3", "Missing Song")
         try:
             with self.client.websocket_connect("/ws") as ws:
                 seen = self._drain_until(ws, "nowplaying", "nowprogress")
                 self.assertEqual(seen["nowplaying"]["track"], "Missing Song")
         finally:
-            dashboard._music_current = None
+            dashboard.player.current = None
 
     def test_every_replayed_frame_carries_a_type_and_timestamp(self):
         with self.client.websocket_connect("/ws") as ws:
