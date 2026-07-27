@@ -3,11 +3,11 @@
 Blocking by design — callers run it on a worker thread (``asyncio.to_thread``).
 """
 import audioop
-import subprocess
 import wave
 
 from server.textutil import norm
 
+from .convert import to_board_wav
 from .scratch import discard, scratch
 
 # Whisper reliably hallucinates one of these canned phrases when fed a near-silent clip
@@ -43,7 +43,7 @@ class Transcriber:
         """Transcribe a WAV recording. Returns the text, or '' if nothing was really said."""
         mono = scratch("in_mono")
         try:
-            self._to_mono_16k(wav, mono)
+            to_board_wav(wav, mono)   # also the downmix Whisper wants
             peak, rms = self._normalize_in_place(mono)
             text = self._recognise(mono)
         finally:
@@ -53,11 +53,6 @@ class Transcriber:
         return text
 
     # ---- steps, split out so each is independently readable/testable ----
-    @staticmethod
-    def _to_mono_16k(src, dst):
-        subprocess.run(["afconvert", "-f", "WAVE", "-d", "LEI16@16000", "-c", "1", src, dst],
-                       check=True)
-
     def _normalize_in_place(self, path):
         """Raise a quiet recording toward ``TARGET_PEAK``. Returns the PRE-normalisation
         (peak, rms), which is what the hallucination check must judge."""

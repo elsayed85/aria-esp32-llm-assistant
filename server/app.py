@@ -8,11 +8,8 @@ broadcasts a structured event for every step so the browser shows it all live.
 Run:  ./.venv/bin/python dashboard.py      (serves http://127.0.0.1:8000)
 """
 import asyncio
-import datetime
 import glob
 import json
-import re
-import subprocess
 import time
 import anthropic
 import openai
@@ -20,20 +17,21 @@ from fastapi import Body, FastAPI, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import HTMLResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 
-from server.device import BoardClient, BoardRecorder
+from server.device import BoardClient, BoardRecorder, DevicePresence
 from server.config import cfg   # loads .env + config/*.yaml; the single source of truth
 from server.paths import ROOT   # repo root — anchors web/, alerts.json
 from server import states       # the UI state contract (single source of truth)
 from server.bus import EventBus
 from server.states import StateMachine
-from server.tools import FunctionTool, ToolRegistry, WebSearchTool, clamp_int, info_tools
-from server.audio.dsp import wav_levels
+from server.tools import (EndCallTool, SpeakTextTool, ToolRegistry, WebSearchTool,
+                          alert_tools, clamp_int, device_tools, info_tools, music_tools)
+from server.audio.convert import to_board_wav
 from server.audio.scratch import discard, safe_ext, scratch
 from server.audio.stt import Transcriber
 from server.audio.tts import Speech
 from server.music.library import MusicLibrary
 from server.music.player import MusicPlayer
-from server.alerts import AlertScheduler, clock_delay, spoken_duration
+from server.alerts import AlertScheduler
 from server.brain import Brain
 from server.brain.call import CallSession
 from server.brain.turn import TurnRunner
@@ -79,10 +77,6 @@ STT_LANGUAGE = cfg.server.models.stt_language
 TTS_MODEL = cfg.server.models.tts
 SYSTEM = cfg.system_prompt          # prompts/system.txt (home identity templated in)
 DEFAULT_DELIVERY = cfg.server.voice.default_delivery
-# Tool schemas + mood-light colours live in server/tools/defs.py (named defs, not
-# schemas, so it doesn't shadow the registry's schemas() function on server.tools).
-from server.tools.defs import (SEARCH_MUSIC_TOOL, PLAY_MUSIC_TOOL, PLAY_PLAYLIST_TOOL,  # noqa: E402
-                               MUSIC_CONTROL_TOOL, ADD_MUSIC_TOOL, COLORS, DEVICE_TOOLS)
 HOME_TZ = cfg.server.home.tz        # the one home identity (config/server.yaml)
 CONNECT_LINE = cfg.server.voice.connect_line
 DISCONNECT_LINE = cfg.server.voice.disconnect_line
@@ -107,6 +101,9 @@ listen_gate = ListenGate()
 
 board = BoardClient(cfg.device.board_ip, cfg.device.board_port, cfg.device.fs)
 recorder = BoardRecorder(board)
+# Whether a session has adopted a board and whether it last answered — the question every
+# tool asks before it promises the user anything (server/device/presence.py).
+presence = DevicePresence(board)
 # Optional deps degrade inside these: `library.can_download` reflects yt-dlp,
 # `library.tags.available` reflects mutagen.
 stt = Transcriber(oai, STT_MODEL, STT_LANGUAGE)
@@ -145,24 +142,6 @@ scheduler = AlertScheduler(bus, state, board, floor, speak=turns.speak,
 # ---------------------------------------------------------------------------
 # Runtime state still owned by this module (each moves out in a later step).
 # ---------------------------------------------------------------------------
-# The tool list handed to Claude is tools.schemas() (availability-gated);
-# device/music/scheduler/speech tools are registered near the bottom of this file,
-# info + web tools register themselves in server/tools/.
-# "connected" = session intent: a device has been selected/adopted (the browser handshake,
-# /api/select, or _ensure_connected). "online" = last OBSERVED reachability, updated
-# whenever we actually talk to the board. They are separate because a user-driven
-# disconnect must not be undone by a successful poll, and a board that silently vanishes
-# must not keep being reported as available (it used to: "connected" was set True and
-# never cleared, so the music/speech tools happily promised playback to a dead board).
-# None = not yet known; treated optimistically so the first command is never refused.
-active = {"ip": board.host, "port": board.port, "connected": False, "online": None}
-
-
-def _device_available():
-    """True unless we have positive evidence the board is unreachable."""
-    return bool(active.get("connected")) and active.get("online") is not False
-
-
 last_status = {}      # most recent board telemetry, replayed to newly-connected clients
 last_rtc = {}         # most recent board clock snapshot, likewise replayed
 MAIN_LOOP = None       # captured on startup so worker threads can schedule alerts
@@ -186,7 +165,7 @@ async def _emit_status():
         data["connected"] = True
     except Exception:
         data = {"connected": False}
-    active["online"] = data["connected"]      # the freshest reachability signal we get
+    presence.observe(data["connected"])       # the freshest reachability signal we get
     # Carry the call flag so the dashboard can self-heal a stuck "In call" UI if it
     # ever missed the call=False event (e.g. a device-side hang-up during a WS hiccup).
     # This loop only runs when NOT in a call, so this is always False here — used purely
@@ -232,7 +211,7 @@ async def _status_loop():
             # re-assert of the state it already shows, so there's no flicker.
             await emit("state", state=state.current())
             idle = state.current() == "idle" and not call.active and not floor.streaming
-            if active.get("connected") and idle:
+            if presence.connected and idle:
                 await _emit_status()
                 if n % RTC_EVERY == 0:
                     await _emit_rtc()
@@ -240,271 +219,17 @@ async def _status_loop():
         await asyncio.sleep(STATUS_POLL)
 
 
-# ---------- blocking pipeline steps (run in threadpool) ----------
-# Whisper reliably hallucinates one of these canned phrases when fed a near-silent
-# clip (you tapped talk but said nothing). We drop them ONLY when the raw audio was
-# essentially silent, so a genuine short "thanks"/"bye" still gets through.
-NO_MUSIC = "There's no music on the device yet — drop audio files into the music folder."
-NO_DEVICE = "The device isn't connected right now, so I can't play it."
-
-
-# ---- music tool handlers (registered into the tool registry near the bottom) ----
-# Each returns a plain string; music is queued and played after the reply, and reports
-# device availability so Claude can tell the user honestly.
-def _tool_search_music(inp):
-    if library.is_empty():
-        return NO_MUSIC
-    hits = library.names(inp.get("query", ""))
-    if not hits:
-        return "No songs match that. Available on the device: " + ", ".join(library.names()) + "."
-    return "Found %d song(s): %s." % (len(hits), ", ".join(hits))
-
-
-def _tool_play_music(inp):
-    if not _device_available():
-        return NO_DEVICE
-    track, names = library.match(inp.get("track", ""))
-    if not names:
-        return NO_MUSIC
-    if track is None:
-        return "I couldn't find that song. Available tracks: " + ", ".join(names) + "."
-    player.enqueue([track])
-    if player.running:
-        return "Added %s to the queue." % track.name
-    return "Playing %s now." % track.name
-
-
-def _tool_play_playlist(inp):
-    if not _device_available():
-        return NO_DEVICE
-    tracks = library.search(inp.get("filter", ""), limit=500)
-    if not tracks:
-        return "I couldn't find any songs for that. The library has: " + ", ".join(library.names()) + "."
-    shuffle = bool(inp.get("shuffle"))
-    player.shuffle = shuffle
-    player.enqueue(tracks)
-    return "Queued %d songs%s; starting now." % (len(tracks), " on shuffle" if shuffle else "")
-
-
-def _tool_music_control(inp):
-    action = {"previous": "prev", "skip": "next"}.get(inp.get("action", ""), inp.get("action", ""))
-    return player.signal(action)
-
-
-def _tool_add_to_library(inp):
-    q = (inp.get("query", "") or "").strip()
-    if not q:
-        return "Which song should I add? Give me the title and artist."
-    try:
-        path = library.download(q)             # blocking (~10-30s); we're on a worker thread
-    except Exception as e:
-        return "I couldn't download that one: %s" % str(e)[:160]
-    nm = library.display_name(path)
-    return "Added %s to the library — say 'play %s' to hear it." % (nm, nm)
-
-
-# ---------- device + scheduler tool helpers (handlers registered via the tool registry) ----------
-_OFFLINE = "The device isn't reachable right now."
-
-
-def _board_cmd(line):
-    """Send one board command from a tool handler; None if the board didn't answer.
-
-    Records what we just learned about reachability in `active["online"]`, so the tools
-    have a truthful answer to "is the device there?" without a separate probe."""
-    try:
-        resp = board.command(line)
-    except Exception:
-        active["online"] = False
-        return None
-    active["online"] = True
-    return resp
-
-
-_emit_soon = bus.emit_threadsafe   # publish from a worker thread (tool handlers)
-
-
-def _light_result(resp, ok):
-    if resp is None:
-        return _OFFLINE
-    if resp.startswith("ERR"):
-        return "Mood lighting needs the board firmware update deployed first."
-    return "Done — %s." % ok
-
-
-def _fw_result(resp, ok):
-    if resp is None:
-        return _OFFLINE
-    if resp.startswith("ERR"):
-        return "That control needs the board firmware update deployed first."
-    return "Done — %s." % ok
-
-
-# ---- device / scheduler / speech tool handlers (registered below) ----
-def _tool_end_call(inp):
-    if not call.request_hangup():
-        return "There's no active call right now, so there's nothing to hang up."
-    return "Okay — say a short goodbye; I'll hang up right after."
-
-
-def _tool_set_light(inp):
-    color = (inp.get("color") or "").strip().lower()
-    if inp.get("brightness") is not None:
-        _board_cmd("BRIGHT %d" % clamp_int(inp.get("brightness"), 0, 100, 60))
-    if color in ("rainbow", "auto", "default", "", "animate"):
-        resp = _board_cmd("MOODOFF")
-        if resp is not None and not resp.startswith("ERR"):
-            _emit_soon("mood", rgb=None)          # browser orb/ring back to rainbow
-        return _light_result(resp, "the ring is back to the rotating rainbow")
-    if color not in COLORS:
-        return ("I don't know the colour '%s'. Try warm, white, red, orange, yellow, green, "
-                "cyan, blue, purple, pink — or 'rainbow'." % color)
-    r, g, b = COLORS[color]
-    resp = _board_cmd("MOOD %d %d %d" % (r, g, b))
-    if resp is not None and not resp.startswith("ERR"):
-        _emit_soon("mood", rgb=[r, g, b])         # mirror on the dashboard orb/ring
-    return _light_result(resp, "the ring is now %s" % color)
-
-
-def _tool_set_brightness(inp):
-    lvl = clamp_int(inp.get("level"), 0, 100, 60)
-    return _fw_result(_board_cmd("BRIGHT %d" % lvl), "ring brightness set to %d%%" % lvl)
-
-
-def _tool_set_volume(inp):
-    lvl = clamp_int(inp.get("level"), 0, 100, 70)
-    r = _board_cmd("VOL %d" % lvl)
-    return "Speaker volume set to %d%%." % lvl if r is not None else _OFFLINE
-
-
-def _tool_chime(inp):
-    seqs = {"ding": [(880, 160)], "success": [(660, 120), (990, 200)],
-            "alert": [(1200, 120), (1200, 140)],
-            "alarm": [(988, 200), (1319, 200), (988, 260)]}
-    style = (inp.get("style") or "ding").lower()
-    for hz, ms in seqs.get(style, seqs["ding"]):
-        if _board_cmd("TONE %d %d" % (hz, ms)) is None:
-            return _OFFLINE
-    return "Played the %s chime." % style
-
-
-def _tool_speak_text(inp):
-    if gemini_tts is None:
-        return "Multilingual voice isn't available right now."
-    text = (inp.get("text") or "").strip()
-    if not text:
-        return "What should I say, and in which language?"
-    if not _device_available():
-        return "The device isn't connected right now, so I can't play it."
-    if floor.streaming or player.queue or turns.speech_pending:
-        return "The device is busy playing something — try again in a moment."
-    try:
-        raw = gemini_tts.synthesize(text, voice=inp.get("voice"), style=inp.get("style"))
-        final = scratch("speak")
-        subprocess.run(["afconvert", "-f", "WAVE", "-d", "LEI16@16000", "-c", "1", raw, final],
-                       check=True)
-        turns.queue_speech(final)        # played right after the reply, then discarded
-        return "Ready — I'll say that on the speaker right after this."
-    except Exception as e:
-        return "Sorry, I couldn't generate that voice clip (%s)." % e
-
-
-def _tool_set_timer(inp):
-    secs = clamp_int(inp.get("seconds"), 0, 86400, 0) + clamp_int(inp.get("minutes"), 0, 1440, 0) * 60
-    if secs <= 0:
-        return "How long should the timer run?"
-    label = (inp.get("label") or "").strip()
-    msg = "%s timer is done." % label if label else "Your timer is done."
-    if not scheduler.schedule(secs, msg):
-        return _OFFLINE
-    return "Timer set for %s." % spoken_duration(secs)
-
-
-def _tool_set_alarm(inp):
-    delay = clock_delay(inp.get("at"), HOME_TZ)
-    if not delay:
-        return "What time should the alarm go off? Give a time like 7:30."
-    label = (inp.get("label") or "").strip()
-    msg = "%s." % label if label else "Your alarm is going off."
-    if not scheduler.schedule(delay, msg):
-        return _OFFLINE
-    return "Alarm set for %s, %s from now." % (inp.get("at"), spoken_duration(delay))
-
-
-def _tool_set_reminder(inp):
-    text = (inp.get("text") or "").strip()
-    if not text:
-        return "What should I remind you about?"
-    if inp.get("at"):
-        delay, when = clock_delay(inp.get("at"), HOME_TZ), "at %s" % inp.get("at")
-    elif inp.get("in_minutes") is not None:
-        delay = clamp_int(inp.get("in_minutes"), 0, 10080, 0) * 60
-        when = "in %s" % spoken_duration(delay) if delay else None
-    else:
-        delay, when = None, None
-    if not delay:
-        return "When should I remind you — in how many minutes, or at what time?"
-    if not scheduler.schedule(delay, "Reminder: %s" % text):
-        return _OFFLINE
-    return "Okay, I'll remind you %s: %s" % (when, text)
-
-
-def _tool_list_alerts(inp):
-    if not scheduler.pending:
-        return "You have no timers, alarms, or reminders set."
-    now = time.time()
-    return "Pending: " + "; ".join(
-        "number %d, %s, in %s" % (a["id"], a["label"],
-                                  spoken_duration(max(0, a["fire_at"] - now)))
-        for a in scheduler.sorted_pending()) + "."
-
-
-def _tool_cancel_alert(inp):
-    which = str(inp.get("which") or "").strip().lower()
-    if which in ("all", "everything", ""):
-        n = scheduler.cancel_all()
-        scheduler.publish_soon()
-        return "Cancelled all %d." % n if n else "There's nothing to cancel."
-    # By id first ("cancel number 2"), then by label ("cancel the pasta timer"). A numeric
-    # request that matches no id still falls through to the label search, so a label that
-    # happens to start with a digit ("5 minute break") is still reachable.
-    try:
-        aid = int(which.lstrip("#"))
-    except ValueError:
-        aid = None
-    if aid is None or not scheduler.cancel(aid):
-        aid = scheduler.find_by_label(which)
-        if aid is None or not scheduler.cancel(aid):
-            return "I couldn't find that timer or alarm."
-    scheduler.publish_soon()
-    return "Cancelled that one."
-
-
-# ---- add the tools whose handlers need the board + event-loop state that lives here ----
-# (Step 9b turns each of these into its own class in server/tools/, with the collaborator
-# it actually needs — the player, the scheduler, the call — passed in.)
-_DEV = {t["name"]: t for t in DEVICE_TOOLS}
-tools.add(
-    FunctionTool("search_music_library", SEARCH_MUSIC_TOOL, _tool_search_music),
-    FunctionTool("play_music", PLAY_MUSIC_TOOL, _tool_play_music),
-    FunctionTool("play_playlist", PLAY_PLAYLIST_TOOL, _tool_play_playlist),
-    FunctionTool("music_control", MUSIC_CONTROL_TOOL, _tool_music_control),
-    FunctionTool("add_to_library", ADD_MUSIC_TOOL, _tool_add_to_library,
-                 available=lambda: library.can_download,
-                 offline_msg="Downloading isn't set up on this device — "
-                             "I can only play songs already in the library."),
-    FunctionTool("set_light", _DEV["set_light"], _tool_set_light),
-    FunctionTool("set_brightness", _DEV["set_brightness"], _tool_set_brightness),
-    FunctionTool("set_volume", _DEV["set_volume"], _tool_set_volume),
-    FunctionTool("chime", _DEV["chime"], _tool_chime),
-    FunctionTool("speak_text", _DEV["speak_text"], _tool_speak_text),
-    FunctionTool("set_timer", _DEV["set_timer"], _tool_set_timer),
-    FunctionTool("set_alarm", _DEV["set_alarm"], _tool_set_alarm),
-    FunctionTool("set_reminder", _DEV["set_reminder"], _tool_set_reminder),
-    FunctionTool("list_alerts", _DEV["list_alerts"], _tool_list_alerts),
-    FunctionTool("cancel_alert", _DEV["cancel_alert"], _tool_cancel_alert),
-    FunctionTool("end_call", _DEV["end_call"], _tool_end_call),
-)
+# ---------- the tools Claude can call ----------
+# One class per tool in server/tools/, each constructed with exactly the collaborators it
+# needs. This block used to be ~250 lines of handlers plus a table of schemas that lived in
+# a different file again.
+tools.add(*music_tools(library, player, presence),
+          *device_tools(presence, bus),
+          *alert_tools(scheduler, tz=HOME_TZ),
+          # `tts` is None when the Gemini SDK/key is missing, which the tool reports as
+          # unavailable rather than being offered and then apologising.
+          SpeakTextTool(gemini_tts, presence, floor, player, turns),
+          EndCallTool(call))
 
 
 # ---------- routes ----------
@@ -513,7 +238,7 @@ async def _capture_loop():
     global MAIN_LOOP
     MAIN_LOOP = asyncio.get_running_loop()
     bus.bind(MAIN_LOOP)                            # let worker threads publish events
-    state.configure(bus, MAIN_LOOP, _board_cmd)    # wire transitions to the bus + board
+    state.configure(bus, MAIN_LOOP, presence.command)   # wire transitions to bus + board
     scheduler.bind(MAIN_LOOP)            # worker threads can arm alerts from tools
     scheduler.load()                     # re-arm alerts that outlived a restart
     asyncio.create_task(_status_loop())
@@ -855,24 +580,12 @@ async def api_music_download(query: str = Body(..., embed=True)):
     return {"ok": True, "name": library.display_name(path)}
 
 
-def _ensure_connected():
-    """The direct player streams to the known WiFi board; the browser 'connect'
-    handshake (the one-time greeting) is NOT required to play music. If no session
-    has connected yet — the board's boot probe failed so the picker was shown, the
-    server was restarted, or the API was called directly — adopt the default board
-    target and mark it connected so playback still works. If the board turns out to
-    be unreachable, the player degrades gracefully (emits an error, drains the queue)
-    instead of the endpoint hard-failing with a confusing 'device not connected'."""
-    if not active.get("connected"):
-        active["ip"] = active.get("ip") or board.host
-        active["port"] = active.get("port") or board.port
-        board.set_target(active["ip"], active["port"])
-        active["connected"] = True
-
-
 @app.post("/api/music/play")                # play one track by name, directly (no Claude)
 async def api_music_play(track: str = Body(..., embed=True)):
-    _ensure_connected()
+    # Direct playback doesn't need the browser's one-time greeting, just a board to
+    # stream to (presence.adopt explains why). An unreachable board degrades inside the
+    # player — an error event and a drained queue — rather than a confusing 404 here.
+    presence.adopt()
     found, names = library.match(track)
     if found is None:
         return JSONResponse({"ok": False, "error": "not found", "tracks": names}, status_code=404)
@@ -883,7 +596,7 @@ async def api_music_play(track: str = Body(..., embed=True)):
 
 @app.post("/api/music/play_all")            # play/shuffle the whole library, directly (no Claude)
 async def api_music_play_all(shuffle: bool = Body(False, embed=True)):
-    _ensure_connected()
+    presence.adopt()
     tracks = library.search("", 500)
     if not tracks:
         return JSONResponse({"ok": False, "error": "library empty"}, status_code=404)
@@ -921,8 +634,8 @@ async def api_devices():
         online = True
     else:
         online = await asyncio.to_thread(board.probe)
-    if ip == active.get("ip"):
-        active["online"] = online        # the picker's probe is a reachability answer too
+    if ip == presence.ip:
+        presence.observe(online)         # the picker's probe is a reachability answer too
     devs.append({"id": "wifi:%s" % ip, "name": "ESP32-S3 Audio Board", "kind": "wifi",
                  "addr": "%s : %d" % (ip, port), "ip": ip, "port": port,
                  "online": online, "default": True})
@@ -930,27 +643,22 @@ async def api_devices():
                         + glob.glob("/dev/cu.wchusbserial*"))):
         devs.append({"id": "usb:%s" % p, "name": "ESP32 (USB serial)", "kind": "usb",
                      "addr": p, "ip": None, "port": None, "online": True, "default": False})
-    return {"devices": devs, "active": active}
+    return {"devices": devs, "active": presence.snapshot()}
 
 
 @app.post("/api/select")
 async def api_select(ip: str = Body(...), port: int = Body(8888)):
-    # No probe here — the picker already checked reachability, and probing again
-    # (up to a few seconds) is what made connect feel slow.
-    board.set_target(ip, int(port))
-    active["ip"], active["port"] = ip, int(port)
-    # Selecting a (verified-online) device marks it functionally connected, so tools
-    # like play_music work even when the one-time spoken greeting is skipped (e.g. a
-    # page refresh after a server restart). The greeting stays gated on the client.
-    active["connected"] = True
-    active["online"] = None      # fresh target: reachability unknown again, not stale-False
+    # Selecting a (verified-online) device points control at it and marks it functionally
+    # connected, so tools like play_music work even when the one-time spoken greeting is
+    # skipped (e.g. a page refresh after a server restart). The greeting stays gated on the
+    # client, and there's no probe here — the picker already checked.
+    presence.select(ip, port)
     return {"ok": True, "ip": ip, "port": int(port)}
 
 
 @app.post("/api/connect")
 async def api_connect():
-    active["connected"] = True
-    active["online"] = None      # re-probe on next use rather than trusting a stale False
+    presence.connect()
     await emit("info", msg="🔌 connected")
     async with floor.claim(sess.SPEECH) as lease:      # greeting is speech like any other
         await set_state("speaking")
@@ -967,7 +675,7 @@ async def api_connect():
 async def api_disconnect():
     if call.active:
         await call.end()
-    active["connected"] = False
+    presence.disconnect()
     await emit("info", msg="🔌 disconnecting")
     async with floor.claim(sess.SPEECH) as lease:
         await set_state("speaking")
@@ -1002,11 +710,7 @@ async def api_play_audio(request: Request):
     async with floor.claim(sess.UPLOAD) as lease:
         await set_state("speaking")
         try:
-            await asyncio.to_thread(
-                subprocess.run,
-                ["afconvert", "-f", "WAVE", "-d", "LEI16@16000", "-c", "1", src, final],
-                check=True,
-            )
+            await asyncio.to_thread(to_board_wav, src, final)
             await turns.play(lease, final)
         except Exception as e:
             await emit("error", msg="audio: %s" % e)

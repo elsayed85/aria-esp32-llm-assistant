@@ -3,8 +3,7 @@
 Synthesis only — no playback, no board, no event bus, so this stays testable in
 isolation. Blocking by design; callers run it on a worker thread.
 """
-import subprocess
-
+from .convert import to_board_wav
 from .dsp import split_sentences
 from .scratch import discard, scratch
 
@@ -36,7 +35,7 @@ class Speech:
                     instructions=self.instructions(delivery),
                     response_format="wav") as r:
                 r.stream_to_file(raw)
-            self._to_board_format(raw, final)
+            to_board_wav(raw, final)
         finally:
             discard(raw)              # the caller plays `final`, then discards it
         return final
@@ -56,11 +55,5 @@ class Speech:
         if len(chunks) <= 1:
             return chunks
         return [chunks[0], " ".join(chunks[1:])]
-
-    @staticmethod
-    def _to_board_format(src, dst):
-        subprocess.run(["afconvert", "-f", "WAVE", "-d", "LEI16@16000", "-c", "1", src, dst],
-                       check=True)
-
 
 __all__ = ["Speech"]

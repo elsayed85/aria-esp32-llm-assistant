@@ -1,5 +1,5 @@
 """Timers / alarms / reminders: spoken-time parsing, scheduling, the ring lifecycle,
-persistence — and the tool handlers that drive them.
+persistence — and the five tools that drive them.
 
 AlertScheduler is exercised directly with stub collaborators, so there is no board, no TTS
 and no WebSocket. The persistence file always points at a temp dir, so a test run can
@@ -14,6 +14,7 @@ from pathlib import Path
 
 from server import session as sess
 from server.alerts import AlertScheduler, clock_delay, spoken_duration
+from server.tools import ToolRegistry, alert_tools
 
 TZ = "Europe/Berlin"
 
@@ -405,150 +406,166 @@ class Persistence(SchedulerBase):
         self.assertEqual(self.labels(), ["x"])
 
 
-class ToolHandlers(unittest.IsolatedAsyncioTestCase):
-    """The five scheduler tools, against the app's own scheduler."""
+class SchedulerTools(unittest.IsolatedAsyncioTestCase):
+    """The five scheduler tools (server/tools/alerts.py), against a scheduler of our own.
+
+    They used to be handlers on the app module, so testing them meant importing the whole
+    server and swapping its scheduler out. Now the tools take one collaborator, and these
+    run through a registry that holds nothing else.
+    """
 
     async def asyncSetUp(self):
-        from server import app as dashboard
-
-        self.app = dashboard
         self._tmp = tempfile.TemporaryDirectory()
-        self._saved = dashboard.scheduler
-        bus = _StubBus()
 
         async def speak(lease, text, delivery=None):
             pass
 
-        self.sched = AlertScheduler(bus, _StubStates(), _StubBoard(), sess.DeviceFloor(),
-                                    speak=speak, path=Path(self._tmp.name) / "a.json",
-                                    pings=1, gap=0, tz=dashboard.HOME_TZ)
+        self.sched = AlertScheduler(_StubBus(), _StubStates(), _StubBoard(),
+                                    sess.DeviceFloor(), speak=speak,
+                                    path=Path(self._tmp.name) / "a.json",
+                                    pings=1, gap=0, tz=TZ)
         self.sched.bind(asyncio.get_running_loop())
-        dashboard.scheduler = self.sched
+        self.tools = ToolRegistry(*alert_tools(self.sched, tz=TZ))
 
     async def asyncTearDown(self):
         for t in asyncio.all_tasks() - {asyncio.current_task()}:
             t.cancel()
         await asyncio.sleep(0)
-        self.app.scheduler = self._saved
         self._tmp.cleanup()
+
+    # each tool as it is actually reached: through the registry's dispatcher
+    def timer(self, inp=None):
+        return self.tools.dispatch("set_timer", inp)
+
+    def alarm(self, inp=None):
+        return self.tools.dispatch("set_alarm", inp)
+
+    def reminder(self, inp=None):
+        return self.tools.dispatch("set_reminder", inp)
+
+    def listing(self, inp=None):
+        return self.tools.dispatch("list_alerts", inp)
+
+    def cancel(self, inp=None):
+        return self.tools.dispatch("cancel_alert", inp)
 
     def labels(self):
         return sorted(a["label"] for a in self.sched.pending.values())
 
     # ---- timers ----
     async def test_minutes_and_seconds_combine(self):
-        self.assertEqual(self.app._tool_set_timer({"seconds": 90}),
+        self.assertEqual(self.timer({"seconds": 90}),
                          "Timer set for 1 minute 30 seconds.")
-        self.assertEqual(self.app._tool_set_timer({"minutes": 2}), "Timer set for 2 minutes.")
-        self.assertEqual(self.app._tool_set_timer({"minutes": 1, "seconds": 30}),
+        self.assertEqual(self.timer({"minutes": 2}), "Timer set for 2 minutes.")
+        self.assertEqual(self.timer({"minutes": 1, "seconds": 30}),
                          "Timer set for 1 minute 30 seconds.")
         self.assertEqual(len(self.sched.pending), 3)
 
     async def test_zero_length_timer_asks_for_a_duration(self):
-        self.assertEqual(self.app._tool_set_timer({}), "How long should the timer run?")
-        self.assertEqual(self.app._tool_set_timer({"seconds": 0}),
+        self.assertEqual(self.timer({}), "How long should the timer run?")
+        self.assertEqual(self.timer({"seconds": 0}),
                          "How long should the timer run?")
         self.assertEqual(self.sched.pending, {})
 
     async def test_label_is_used_in_the_announcement(self):
-        self.app._tool_set_timer({"minutes": 5, "label": "pasta"})
+        self.timer({"minutes": 5, "label": "pasta"})
         self.assertEqual(self.labels(), ["pasta timer is done."])
 
     async def test_unlabelled_timer_gets_a_generic_announcement(self):
-        self.app._tool_set_timer({"minutes": 5})
+        self.timer({"minutes": 5})
         self.assertEqual(self.labels(), ["Your timer is done."])
 
     # ---- alarms ----
     async def test_alarm_accepts_a_clock_time(self):
-        self.assertIn("Alarm set for 7:30", self.app._tool_set_alarm({"at": "7:30"}))
+        self.assertIn("Alarm set for 7:30", self.alarm({"at": "7:30"}))
         self.assertEqual(len(self.sched.pending), 1)
 
     async def test_alarm_rejects_junk(self):
-        self.assertIn("What time", self.app._tool_set_alarm({}))
-        self.assertIn("What time", self.app._tool_set_alarm({"at": "half past nine"}))
+        self.assertIn("What time", self.alarm({}))
+        self.assertIn("What time", self.alarm({"at": "half past nine"}))
         self.assertEqual(self.sched.pending, {})
 
     async def test_alarm_is_always_within_24h(self):
-        self.app._tool_set_alarm({"at": "7:30"})
+        self.alarm({"at": "7:30"})
         remaining = list(self.sched.pending.values())[0]["fire_at"] - time.time()
         self.assertTrue(0 < remaining <= 24 * 3600 + 1)
 
     # ---- reminders ----
     async def test_reminder_in_minutes(self):
-        out = self.app._tool_set_reminder({"text": "call mum", "in_minutes": 10})
+        out = self.reminder({"text": "call mum", "in_minutes": 10})
         self.assertIn("in 10 minutes", out)
         self.assertEqual(self.labels(), ["Reminder: call mum"])
 
     async def test_reminder_at_a_clock_time(self):
         self.assertIn("at 09:15",
-                      self.app._tool_set_reminder({"text": "standup", "at": "09:15"}))
+                      self.reminder({"text": "standup", "at": "09:15"}))
 
     async def test_reminder_needs_text(self):
-        self.assertEqual(self.app._tool_set_reminder({"text": "  "}),
+        self.assertEqual(self.reminder({"text": "  "}),
                          "What should I remind you about?")
         self.assertEqual(self.sched.pending, {})
 
     async def test_reminder_needs_a_when(self):
         self.assertIn("When should I remind you",
-                      self.app._tool_set_reminder({"text": "something"}))
+                      self.reminder({"text": "something"}))
         self.assertEqual(self.sched.pending, {})
 
     # ---- listing ----
     async def test_listing_empty(self):
-        self.assertEqual(self.app._tool_list_alerts({}),
+        self.assertEqual(self.listing({}),
                          "You have no timers, alarms, or reminders set.")
 
     async def test_listing_includes_id_label_and_remaining(self):
-        self.app._tool_set_timer({"minutes": 5, "label": "pasta"})
-        out = self.app._tool_list_alerts({})
+        self.timer({"minutes": 5, "label": "pasta"})
+        out = self.listing({})
         self.assertIn("number 1", out)
         self.assertIn("pasta timer is done.", out)
 
     async def test_listing_is_sorted_by_fire_time(self):
-        self.app._tool_set_timer({"minutes": 30, "label": "later"})
-        self.app._tool_set_timer({"minutes": 1, "label": "sooner"})
-        out = self.app._tool_list_alerts({})
+        self.timer({"minutes": 30, "label": "later"})
+        self.timer({"minutes": 1, "label": "sooner"})
+        out = self.listing({})
         self.assertLess(out.index("sooner"), out.index("later"))
 
     # ---- cancelling ----
     async def test_cancel_all(self):
-        self.app._tool_set_timer({"minutes": 1})
-        self.app._tool_set_timer({"minutes": 2})
-        self.assertEqual(self.app._tool_cancel_alert({"which": "all"}), "Cancelled all 2.")
+        self.timer({"minutes": 1})
+        self.timer({"minutes": 2})
+        self.assertEqual(self.cancel({"which": "all"}), "Cancelled all 2.")
         self.assertEqual(self.sched.pending, {})
 
     async def test_cancel_all_when_empty(self):
-        self.assertEqual(self.app._tool_cancel_alert({"which": "all"}),
+        self.assertEqual(self.cancel({"which": "all"}),
                          "There's nothing to cancel.")
 
     async def test_cancel_by_number(self):
-        self.app._tool_set_timer({"minutes": 1})
-        self.app._tool_set_timer({"minutes": 2})
-        self.assertEqual(self.app._tool_cancel_alert({"which": "1"}), "Cancelled that one.")
+        self.timer({"minutes": 1})
+        self.timer({"minutes": 2})
+        self.assertEqual(self.cancel({"which": "1"}), "Cancelled that one.")
         self.assertEqual(list(self.sched.pending), [2])
 
     async def test_cancel_by_hash_prefixed_number(self):
-        self.app._tool_set_timer({"minutes": 1})
-        self.assertEqual(self.app._tool_cancel_alert({"which": "#1"}), "Cancelled that one.")
+        self.timer({"minutes": 1})
+        self.assertEqual(self.cancel({"which": "#1"}), "Cancelled that one.")
         self.assertEqual(self.sched.pending, {})
 
     async def test_cancel_by_label_substring(self):
-        self.app._tool_set_timer({"minutes": 5, "label": "pasta"})
-        self.assertEqual(self.app._tool_cancel_alert({"which": "PASTA"}),
+        self.timer({"minutes": 5, "label": "pasta"})
+        self.assertEqual(self.cancel({"which": "PASTA"}),
                          "Cancelled that one.")
         self.assertEqual(self.sched.pending, {})
 
     async def test_a_numeric_miss_falls_through_to_the_label_search(self):
         """So a label that starts with a digit stays reachable."""
-        self.app._tool_set_timer({"minutes": 9, "label": "5 minute break"})
-        self.assertEqual(self.app._tool_cancel_alert({"which": "5"}), "Cancelled that one.")
+        self.timer({"minutes": 9, "label": "5 minute break"})
+        self.assertEqual(self.cancel({"which": "5"}), "Cancelled that one.")
         self.assertEqual(self.sched.pending, {})
 
     async def test_unknown_target_is_reported_without_collateral(self):
-        self.app._tool_set_timer({"minutes": 5, "label": "pasta"})
-        self.assertEqual(self.app._tool_cancel_alert({"which": "999"}),
+        self.timer({"minutes": 5, "label": "pasta"})
+        self.assertEqual(self.cancel({"which": "999"}),
                          "I couldn't find that timer or alarm.")
-        self.assertEqual(self.app._tool_cancel_alert({"which": "risotto"}),
+        self.assertEqual(self.cancel({"which": "risotto"}),
                          "I couldn't find that timer or alarm.")
         self.assertEqual(len(self.sched.pending), 1)
 

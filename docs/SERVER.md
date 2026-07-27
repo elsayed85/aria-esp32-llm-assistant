@@ -56,12 +56,14 @@ K2 press → (board latches) → server BTNGET poll → _button_converse
 | `end_call` | Hang up the current hands-free call |
 | `web_search` | Anthropic native web search (has `allowed_callers:["direct"]` so Haiku can use it) |
 
-Add a tool via the **registry** (`server/tools/`): construct a `Tool(name, schema, handler)`
-and `register()` it. Keyless info/web tools live in `server/tools/{info,web}.py` and self-register
-on import; device/music/scheduler/speech tools register from `server/app.py` (their handlers need
-the board + event loop). Schemas live in `server/tools/defs.py`. Claude gets the availability-gated
-list from `tools.schemas()`, and `tools.dispatch(name, inp)` routes each call. **Restart the server**
-after any change.
+Add a tool as a **class** in `server/tools/` (`info`, `web`, `music`, `device`, `speech`,
+`alerts`, `call`): subclass `Tool`, set `name` + `schema` (use `tool_schema(...)`), implement
+`run(inp) -> str`, take any collaborator you need as a constructor argument, and add it to the
+group's factory. `server/app.py` builds one `ToolRegistry` from those factories: Claude gets the
+availability-gated list from `tools.schemas()` and `tools.dispatch(name, inp)` routes each call —
+returning an honest sentence for an unknown name, an unavailable tool (missing optional dep) or a
+handler that raises. Override `available()` for an optional dependency. The keyless data sources
+behind the info tools are in `server/tools/sources/`. **Restart the server** after any change.
 
 ## Ring/feedback the server drives
 The state machine is one contract (`server/state.py`) shared by server, browser, and firmware
@@ -107,7 +109,7 @@ otherwise the idle-gated poll loop wedged and no further presses (incl. talk) we
 
 ## Key internals (where to look)
 - Models / `home` identity / timing — `config/server.yaml`; system prompt — `prompts/system.txt`;
-  tool schemas — `server/tools/defs.py` (loaded by `server/config.py`)
+  tool schemas — one per class in `server/tools/*.py`
 - `_claude` (in `server/app.py`) — LLM + tool loop (`[CLAUDE]`/`[TIMING]` traces are gated behind
   `ARIA_DEBUG=1` / `config/server.yaml` `debug`, off by default)
 - `_listen_fast` / `_transcribe` (in `server/app.py`) — press-to-talk capture + normalize + Whisper

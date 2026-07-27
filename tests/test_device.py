@@ -11,6 +11,7 @@ import time
 import unittest
 
 from server.device.client import BoardClient
+from server.device.presence import DevicePresence
 from server.device.vad import WINDOW_MS, EnergyVad, TrailingSilenceVad
 
 QUIET = 20          # ambient room noise
@@ -422,6 +423,105 @@ class Client(unittest.TestCase):
             except RuntimeError:
                 pass
             self.assertEqual(c.command("STATUS"), "OK")   # not deadlocked
+
+
+class StubBoard:
+    """A board that answers (or refuses) without a socket."""
+
+    def __init__(self, reply="OK", fail=False):
+        self.host, self.port = "10.0.0.5", 8888
+        self.reply, self.fail = reply, fail
+        self.sent = []
+
+    def command(self, line):
+        self.sent.append(line)
+        if self.fail:
+            raise ConnectionError("stubbed: no board")
+        return self.reply
+
+    def set_target(self, host, port=8888):
+        self.host, self.port = host, int(port)
+
+
+class Presence(unittest.TestCase):
+    """Was B12: `connected` was set once and never cleared, so a board that vanished was
+    still reported as available and the playback tools promised audio to a dead device.
+    Session intent and observed reachability are now separate."""
+
+    def setUp(self):
+        self.board = StubBoard()
+        self.presence = DevicePresence(self.board)
+
+    def test_starts_disconnected_with_reachability_unknown(self):
+        self.assertFalse(self.presence.connected)
+        self.assertIsNone(self.presence.online)
+        self.assertFalse(self.presence.available)
+
+    def test_no_session_means_unavailable_even_when_the_board_answers(self):
+        self.presence.observe(True)
+        self.assertFalse(self.presence.available)
+
+    def test_unknown_reachability_is_optimistic(self):
+        """A fresh start must not refuse the very first command."""
+        self.presence.connect()
+        self.assertIsNone(self.presence.online)
+        self.assertTrue(self.presence.available)
+
+    def test_observed_offline_is_unavailable(self):
+        self.presence.connect()
+        self.presence.observe(False)
+        self.assertFalse(self.presence.available)
+
+    def test_command_records_success(self):
+        self.presence.connect()
+        self.presence.observe(False)
+        self.assertEqual(self.presence.command("STATUS"), "OK")
+        self.assertIs(self.presence.online, True)
+
+    def test_command_records_failure_instead_of_raising(self):
+        self.board.fail = True
+        self.presence.connect()
+        self.assertIsNone(self.presence.command("STATUS"))
+        self.assertIs(self.presence.online, False)
+
+    def test_select_points_the_board_at_a_new_target_and_adopts_it(self):
+        self.presence.observe(False)
+        self.presence.select("10.0.0.9", "9999")
+        self.assertEqual((self.board.host, self.board.port), ("10.0.0.9", 9999))
+        self.assertEqual((self.presence.ip, self.presence.port), ("10.0.0.9", 9999))
+        self.assertTrue(self.presence.connected)
+        self.assertIsNone(self.presence.online)     # fresh target, not stale-False
+
+    def test_disconnect_keeps_the_address(self):
+        self.presence.select("10.0.0.9", 9999)
+        self.presence.disconnect()
+        self.assertFalse(self.presence.connected)
+        self.assertEqual(self.presence.ip, "10.0.0.9")
+
+    def test_adopt_connects_the_default_board_without_a_handshake(self):
+        self.presence.adopt()
+        self.assertTrue(self.presence.connected)
+        self.assertEqual(self.board.host, "10.0.0.5")
+
+    def test_adopt_keeps_what_we_know_about_a_dead_board(self):
+        """Unlike connect(): direct playback must still degrade honestly."""
+        self.presence.observe(False)
+        self.presence.adopt()
+        self.assertIs(self.presence.online, False)
+        self.assertFalse(self.presence.available)
+
+    def test_adopt_leaves_an_existing_session_alone(self):
+        self.presence.select("10.0.0.9", 9999)
+        self.presence.observe(True)
+        self.presence.adopt()
+        self.assertEqual(self.presence.ip, "10.0.0.9")
+        self.assertIs(self.presence.online, True)
+
+    def test_snapshot_is_what_the_dashboard_reports(self):
+        self.presence.select("10.0.0.9", 9999)
+        self.assertEqual(self.presence.snapshot(),
+                         {"ip": "10.0.0.9", "port": 9999,
+                          "connected": True, "online": None})
 
 
 if __name__ == "__main__":

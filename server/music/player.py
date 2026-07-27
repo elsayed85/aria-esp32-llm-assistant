@@ -11,10 +11,10 @@ the player between chunks.
 """
 import asyncio
 import random
-import subprocess
 import time
 
 from server import session as sess
+from server.audio.convert import to_board_wav
 from server.audio.dsp import normalize_pcm, wav_levels, wav_pcm
 from server.audio.scratch import discard, scratch
 
@@ -221,9 +221,7 @@ class MusicPlayer:
         """
         wav = scratch("music")
         try:
-            await asyncio.to_thread(subprocess.run,
-                ["afconvert", "-f", "WAVE", "-d", "LEI16@16000", "-c", "1", path, wav],
-                check=True)
+            await asyncio.to_thread(to_board_wav, path, wav)
             pcm = await asyncio.to_thread(wav_pcm, wav)
             pcm = await asyncio.to_thread(normalize_pcm, pcm)   # even out track loudness
             levels = await asyncio.to_thread(wav_levels, wav, self.FPS, True)

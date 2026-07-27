@@ -122,7 +122,7 @@ class Devices(ApiBase):
             r = self.client.post("/api/select", json={"ip": "10.0.0.9", "port": 9999})
             self.assertEqual(r.json(), {"ok": True, "ip": "10.0.0.9", "port": 9999})
             self.assertEqual(dashboard.board.host, "10.0.0.9")
-            self.assertTrue(dashboard.active["connected"])
+            self.assertTrue(dashboard.presence.connected)
         finally:
             dashboard.board.set_target(*orig)
 
@@ -139,7 +139,7 @@ class Alerts(ApiBase):
         self.assertEqual(self.client.get("/api/alerts").json(), {"items": []})
 
     def test_pending_timer_appears(self):
-        dashboard._tool_set_timer({"minutes": 5, "label": "pasta"})
+        dashboard.tools.dispatch("set_timer", {"minutes": 5, "label": "pasta"})
         items = self.client.get("/api/alerts").json()["items"]
         self.assertEqual(len(items), 1)
         self.assertIn("pasta", items[0]["label"])
@@ -151,7 +151,7 @@ class Alerts(ApiBase):
         self.assertEqual(self.client.post("/api/alerts/424242/cancel").json(), {"ok": False})
 
     def test_cancel_pending_id(self):
-        dashboard._tool_set_timer({"minutes": 5})
+        dashboard.tools.dispatch("set_timer", {"minutes": 5})
         aid = next(iter(dashboard.scheduler.pending))
         self.assertEqual(self.client.post("/api/alerts/%d/cancel" % aid).json(), {"ok": True})
         self.assertEqual(dashboard.scheduler.pending, {})
@@ -233,23 +233,24 @@ class SpeechRoutes(ApiBase):
     happened, so a helper that moves again can't fail quietly.
     """
 
-    _PATCHED = ("emit", "subprocess")
+    _PATCHED = ("emit", "to_board_wav")
 
-    class _Subprocess:
-        """Stands in for the afconvert call; records the argv it was handed."""
+    class _Convert:
+        """Stands in for the afconvert call; records what it was asked to convert."""
 
         def __init__(self):
             self.runs = []
 
-        def run(self, argv, **kw):
-            self.runs.append(argv)
+        def __call__(self, src, dst):
+            self.runs.append((src, dst))
+            return dst
 
     def setUp(self):
         super().setUp()
         self.spoken = []       # (lease, text, delivery)
         self.played = []       # (lease, wav)
         self.events = []       # (type, data)
-        self.subprocess = self._Subprocess()
+        self.convert = self._Convert()
         self._saved_speak, self._saved_play = dashboard.turns.speak, dashboard.turns.play
 
         async def speak(lease, text, delivery=None):
@@ -264,7 +265,7 @@ class SpeechRoutes(ApiBase):
         dashboard.turns.speak = speak
         dashboard.turns.play = play
         dashboard.emit = emit
-        dashboard.subprocess = self.subprocess
+        dashboard.to_board_wav = self.convert
         # A reachable board: the greeting chimes before it speaks, and IsolatedApp's
         # board raises, which would abort the route before any speech.
         dashboard.board.command = lambda line, *a, **k: self.board_calls.append(line) or "OK"
@@ -305,12 +306,10 @@ class SpeechRoutes(ApiBase):
     def test_upload_is_converted_to_board_pcm_then_played(self):
         r = self.client.post("/api/play_audio?ext=mp3&name=clip", content=b"ID3xxxx")
         self.assertTrue(r.json()["ok"])
-        self.assertEqual(len(self.subprocess.runs), 1)
-        argv = self.subprocess.runs[0]
-        self.assertEqual(argv[0], "afconvert")
-        self.assertIn("LEI16@16000", argv)             # 16 kHz mono, what the board wants
-        self.assertTrue(argv[-2].endswith(".mp3"))     # the sanitised source extension
-        self.assertEqual([wav for _, wav in self.played], [argv[-1]])
+        self.assertEqual(len(self.convert.runs), 1)
+        src, dst = self.convert.runs[0]
+        self.assertTrue(src.endswith(".mp3"))          # the sanitised source extension
+        self.assertEqual([wav for _, wav in self.played], [dst])
         self.assertEqual(self.errors, [])
 
     def test_upload_plays_under_the_upload_lease(self):
@@ -411,7 +410,7 @@ class WebSocketReplay(ApiBase):
             self.assertEqual(seen["state"]["state"], dashboard.state.current())
 
     def test_replays_pending_alerts(self):
-        dashboard._tool_set_timer({"minutes": 5, "label": "pasta"})
+        dashboard.tools.dispatch("set_timer", {"minutes": 5, "label": "pasta"})
         with self.client.websocket_connect("/ws") as ws:
             seen = self._drain_until(ws, "alerts")
             self.assertEqual(len(seen["alerts"]["items"]), 1)
