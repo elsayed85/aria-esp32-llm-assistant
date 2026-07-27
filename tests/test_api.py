@@ -11,6 +11,7 @@ from pathlib import Path
 from starlette.testclient import TestClient
 
 from server import app as dashboard
+from server import session as sess
 from server import states
 from server.audio import scratch
 
@@ -218,6 +219,103 @@ class PlayAudioUpload(ApiBase):
             r = self.client.post("/api/play_audio?ext=wav", content=b"RIFFxxxx")
             self.assertEqual(r.status_code, 503)
             self.assertTrue(r.json()["busy"])
+
+
+class SpeechRoutes(ApiBase):
+    """The four routes that drive audio themselves: typed "say this", the two greetings,
+    and an uploaded clip.
+
+    Was B19: these are the only speech paths with no coverage past their early returns,
+    and they went on calling the module-level `_speak` / `_play_with_viz` after those
+    moved onto TurnRunner. Each call sits inside a try/except, so instead of failing
+    loudly the routes answered `{"ok": True}` and emitted a NameError as an `error`
+    toast — the device just stayed silent. These tests assert the audio actually
+    happened, so a helper that moves again can't fail quietly.
+    """
+
+    _PATCHED = ("emit", "subprocess")
+
+    class _Subprocess:
+        """Stands in for the afconvert call; records the argv it was handed."""
+
+        def __init__(self):
+            self.runs = []
+
+        def run(self, argv, **kw):
+            self.runs.append(argv)
+
+    def setUp(self):
+        super().setUp()
+        self.spoken = []       # (lease, text, delivery)
+        self.played = []       # (lease, wav)
+        self.events = []       # (type, data)
+        self.subprocess = self._Subprocess()
+        self._saved_speak, self._saved_play = dashboard.turns.speak, dashboard.turns.play
+
+        async def speak(lease, text, delivery=None):
+            self.spoken.append((lease, text, delivery))
+
+        async def play(lease, wav, *a, **kw):
+            self.played.append((lease, wav))
+
+        async def emit(kind, **data):
+            self.events.append((kind, data))
+
+        dashboard.turns.speak = speak
+        dashboard.turns.play = play
+        dashboard.emit = emit
+        dashboard.subprocess = self.subprocess
+        # A reachable board: the greeting chimes before it speaks, and IsolatedApp's
+        # board raises, which would abort the route before any speech.
+        dashboard.board.command = lambda line, *a, **k: self.board_calls.append(line) or "OK"
+
+    def tearDown(self):
+        dashboard.turns.speak = self._saved_speak
+        dashboard.turns.play = self._saved_play
+        super().tearDown()
+
+    @property
+    def errors(self):
+        return [d.get("msg") for kind, d in self.events if kind == "error"]
+
+    def test_say_speaks_the_typed_text(self):
+        r = self.client.post("/api/say", json={"text": "hello there"})
+        self.assertTrue(r.json()["ok"])
+        self.assertEqual([t for _, t, _ in self.spoken], ["hello there"])
+        self.assertEqual(self.errors, [])
+
+    def test_say_holds_the_speech_lease_so_it_cannot_talk_over_a_call(self):
+        self.client.post("/api/say", json={"text": "x"})
+        self.assertEqual(self.spoken[0][0].activity, sess.SPEECH)
+
+    def test_connect_chimes_then_greets(self):
+        self.client.post("/api/connect")
+        self.assertIn("TONE 880 130", self.board_calls)
+        self.assertEqual(self.spoken[0][1:],
+                         (dashboard.CONNECT_LINE, "bright and welcoming"))
+        self.assertEqual(self.errors, [])
+
+    def test_disconnect_signs_off_before_the_falling_chime(self):
+        self.client.post("/api/disconnect")
+        self.assertEqual(self.spoken[0][1:],
+                         (dashboard.DISCONNECT_LINE, "soft and calm"))
+        self.assertIn("TONE 523 150", self.board_calls)
+        self.assertEqual(self.errors, [])
+
+    def test_upload_is_converted_to_board_pcm_then_played(self):
+        r = self.client.post("/api/play_audio?ext=mp3&name=clip", content=b"ID3xxxx")
+        self.assertTrue(r.json()["ok"])
+        self.assertEqual(len(self.subprocess.runs), 1)
+        argv = self.subprocess.runs[0]
+        self.assertEqual(argv[0], "afconvert")
+        self.assertIn("LEI16@16000", argv)             # 16 kHz mono, what the board wants
+        self.assertTrue(argv[-2].endswith(".mp3"))     # the sanitised source extension
+        self.assertEqual([wav for _, wav in self.played], [argv[-1]])
+        self.assertEqual(self.errors, [])
+
+    def test_upload_plays_under_the_upload_lease(self):
+        self.client.post("/api/play_audio?ext=wav", content=b"RIFFxxxx")
+        self.assertEqual(self.played[0][0].activity, sess.UPLOAD)
 
 
 class ScratchFiles(unittest.TestCase):

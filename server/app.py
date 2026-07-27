@@ -677,7 +677,7 @@ async def api_say(text: str = Body(..., embed=True)):
         await set_state("speaking")
         await emit("info", msg="speaking: %s" % text)
         try:
-            await _speak(lease, text)
+            await turns.speak(lease, text)
         except Exception as e:
             await emit("error", msg="speak: %s" % e)
         await set_state("idle")
@@ -952,7 +952,7 @@ async def api_connect():
         await set_state("speaking")
         try:
             await asyncio.to_thread(board.command, "TONE 880 130")    # quick chime
-            await _speak(lease, CONNECT_LINE, "bright and welcoming")
+            await turns.speak(lease, CONNECT_LINE, "bright and welcoming")
         except Exception as e:
             await emit("error", msg="connect: %s" % e)
         await set_state("idle")
@@ -968,20 +968,12 @@ async def api_disconnect():
     async with floor.claim(sess.SPEECH) as lease:
         await set_state("speaking")
         try:
-            await _speak(lease, DISCONNECT_LINE, "soft and calm")
+            await turns.speak(lease, DISCONNECT_LINE, "soft and calm")
             await asyncio.to_thread(board.command, "TONE 523 150")    # falling chime
         except Exception as e:
             await emit("error", msg="disconnect: %s" % e)
         await set_state("idle")
     return {"ok": True, "connected": False}
-
-
-def safe_ext(ext, default="bin"):
-    """Sanitise the caller-supplied source extension before it lands in a filename.
-    It used to be concatenated straight into a path, so `?ext=../../evil` wrote outside
-    the scratch directory. Only a short alphanumeric suffix is meaningful to afconvert."""
-    ext = (ext or "").strip().lstrip(".").lower()
-    return ext if (ext.isalnum() and 0 < len(ext) <= 5) else default
 
 
 @app.post("/api/play_audio")
@@ -1011,7 +1003,7 @@ async def api_play_audio(request: Request):
                 ["afconvert", "-f", "WAVE", "-d", "LEI16@16000", "-c", "1", src, final],
                 check=True,
             )
-            await _play_with_viz(lease, final)
+            await turns.play(lease, final)
         except Exception as e:
             await emit("error", msg="audio: %s" % e)
         finally:
