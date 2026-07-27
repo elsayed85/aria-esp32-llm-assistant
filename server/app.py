@@ -35,6 +35,7 @@ from server.audio.tts import Speech
 from server.music.library import MusicLibrary
 from server.music.player import MusicPlayer
 from server.alerts import AlertScheduler, clock_delay, spoken_duration
+from server.brain import Brain
 from server import session as sess
 from server.session import DeviceFloor, ListenGate
 
@@ -81,6 +82,7 @@ DEFAULT_DELIVERY = cfg.server.voice.default_delivery
 # schemas, so it doesn't shadow the registry's schemas() function on server.tools).
 from server.tools.defs import (SEARCH_MUSIC_TOOL, PLAY_MUSIC_TOOL, PLAY_PLAYLIST_TOOL,  # noqa: E402
                                MUSIC_CONTROL_TOOL, ADD_MUSIC_TOOL, COLORS, DEVICE_TOOLS)
+HOME_TZ = cfg.server.home.tz        # the one home identity (config/server.yaml)
 CONNECT_LINE = cfg.server.voice.connect_line
 DISCONNECT_LINE = cfg.server.voice.disconnect_line
 
@@ -114,6 +116,9 @@ library = MusicLibrary()
 player = MusicPlayer(board, library, bus, state, floor, in_call=lambda: _call_active)
 # Timers/alarms/reminders. `speak` is injected so the scheduler doesn't own TTS; alerts
 # persist to alerts.json so a restart doesn't silently drop a pending timer.
+brain = Brain(claude, tool_registry, state, MODEL, MAX_TOKENS, TOOL_ROUNDS,
+              SYSTEM, DEFAULT_DELIVERY, tz=HOME_TZ, city=cfg.server.home.city,
+              max_turns=cfg.server.models.history_turns, debug=_dbg)
 scheduler = AlertScheduler(bus, state, board, floor, speak=lambda *a: _speak(*a),
                            path=ROOT / "alerts.json",
                            pings=cfg.server.timing.alert_pings,
@@ -127,7 +132,6 @@ scheduler = AlertScheduler(bus, state, board, floor, speak=lambda *a: _speak(*a)
 # The tool list handed to Claude is tool_registry.schemas() (availability-gated);
 # device/music/scheduler/speech tools are registered near the bottom of this file,
 # info + web tools register themselves in server/tools/.
-history = []          # Claude conversation memory
 # "connected" = session intent: a device has been selected/adopted (the browser handshake,
 # /api/select, or _ensure_connected). "online" = last OBSERVED reachability, updated
 # whenever we actually talk to the board. They are separate because a user-driven
@@ -294,77 +298,6 @@ def _tool_add_to_library(inp):
         return "I couldn't download that one: %s" % str(e)[:160]
     nm = library.display_name(path)
     return "Added %s to the library — say 'play %s' to hear it." % (nm, nm)
-
-
-HOME_TZ = cfg.server.home.tz          # Alex's home timezone
-
-
-def _system_prompt():
-    """SYSTEM plus a live clock line, rebuilt each turn so Claude always knows the current
-    local time — needed to reason about 'in a minute', 'an hour from now', alarms, etc."""
-    try:
-        from zoneinfo import ZoneInfo
-        now = datetime.datetime.now(ZoneInfo(HOME_TZ))
-        stamp = now.strftime("%A, %B %d %Y, %I:%M %p").replace(" 0", " ")
-        return SYSTEM + (" Right now it is %s in %s (%s); use this as the current "
-                         "local time whenever you need to know 'now'." % (stamp, cfg.server.home.city, HOME_TZ))
-    except Exception:
-        return SYSTEM
-
-
-def _claude(text):
-    """Run Claude with tool-use (client + server tools), returning (reply, delivery_cue).
-
-    Tool rounds run on a local message list; only the clean user text + final reply
-    are kept in `history`, so server-tool blocks and tool plumbing don't accumulate."""
-    delivery = DEFAULT_DELIVERY
-    msgs = history + [{"role": "user", "content": text}]
-    reply = "Sorry, I got a little tangled up there."
-    tool_ring = False                        # ring goes red while a tool/web-search runs
-    try:
-        for _round in range(TOOL_ROUNDS):    # bounded tool-use loop
-            _ct = time.time()
-            resp = claude.messages.create(model=MODEL, max_tokens=MAX_TOKENS, system=_system_prompt(),
-                                          messages=msgs, tools=tool_registry.schemas())
-            _dbg("[CLAUDE] round %d api=%.1fs stop=%s" % (_round, time.time() - _ct, resp.stop_reason))
-            if resp.stop_reason in ("pause_turn", "tool_use") and not tool_ring:
-                tool_ring = True             # first tool this turn -> hold the ring red
-                set_state_threadsafe("tool")
-            if resp.stop_reason == "pause_turn":          # server tool (web search) paused
-                msgs.append({"role": "assistant", "content": resp.content})
-                continue
-            if resp.stop_reason == "tool_use":            # client tools we execute
-                _names = [b.name for b in resp.content if b.type == "tool_use"]
-                _tt = time.time()
-                msgs.append({"role": "assistant", "content": resp.content})
-                msgs.append({"role": "user", "content": [
-                    {"type": "tool_result", "tool_use_id": b.id,
-                     "content": tool_registry.dispatch(b.name, b.input or {})}
-                    for b in resp.content if b.type == "tool_use"]})
-                _dbg("[CLAUDE]   tools=%s exec=%.1fs" % (_names, time.time() - _tt))
-                continue
-            reply = "".join(b.text for b in resp.content if b.type == "text").strip() or reply
-            # The cue marks the start of the spoken reply. After a server tool (web search)
-            # the model may emit filler before it, so search anywhere and drop the prefix.
-            m = re.search(r"\(\((.{1,60}?)\)\)\s*", reply)
-            if m:
-                delivery = m.group(1).strip()
-                reply = reply[m.end():].strip()
-            break
-    except anthropic.APIError as e:
-        # No/poor uplink (timeout, connection, 5xx). Fail fast with something we can
-        # actually speak, and don't persist this dead turn to memory.
-        _dbg("[CLAUDE] api error: %r" % e)
-        if tool_ring:
-            set_state_threadsafe("thinking")
-        return ("I can't reach the network right now — please try again in a moment.",
-                "apologetic and brief")
-    finally:
-        if tool_ring:
-            set_state_threadsafe("thinking")   # restore 'thinking' after tools finish
-    history.append({"role": "user", "content": text})
-    history.append({"role": "assistant", "content": reply})
-    return reply, delivery
 
 
 # ---------- device + scheduler tool helpers (handlers registered via the tool registry) ----------
@@ -679,7 +612,7 @@ async def _respond(text):
     """
     async with floor.claim(sess.SPEECH) as lease:
         _t = time.time()
-        reply, delivery = await asyncio.to_thread(_claude, text)
+        reply, delivery = await asyncio.to_thread(brain.reply, text)
         _dbg("[TIMING] claude(+tools)=%.1fs reply_len=%d" % (time.time() - _t, len(reply)))
         await emit("reply", text=reply)
         # Stay in "thinking" while the reply's TTS is still generating — the device is
@@ -1068,7 +1001,7 @@ async def _button_converse():
 async def _button_reset():
     """BOOT button = start a new conversation (clear the LLM memory), with a
     confirming tone + green success ring."""
-    history.clear()
+    brain.forget()
     try:
         await asyncio.to_thread(board.command, "TONE 660 100")
     except Exception:
@@ -1411,7 +1344,7 @@ async def api_play_audio(request: Request):
 
 @app.post("/api/reset_memory")
 async def api_reset_memory():
-    history.clear()
+    brain.forget()
     await emit("info", msg="conversation memory cleared")
     return {"ok": True}
 

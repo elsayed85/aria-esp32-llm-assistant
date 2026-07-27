@@ -50,7 +50,7 @@ class IsolatedApp:
         self._saved_probe = dashboard.board.probe
         self._saved_vad = dashboard.recorder.record_vad
         self._saved_ptt = dashboard.recorder.record_ptt
-        self._saved_history = list(dashboard.history)
+        self._saved_history = list(dashboard.brain.history)
         self.board_calls = []
 
         def _dead_board(line, *a, **k):
@@ -76,7 +76,7 @@ class IsolatedApp:
         dashboard._hangup_requested = False
         dashboard.floor._lease = None        # nothing owns the device
         dashboard.listen_gate.reset()
-        dashboard.history.clear()
+        dashboard.brain.forget()
 
     def tearDown(self):
         dashboard.scheduler.path = self._saved_alert_path
@@ -90,7 +90,7 @@ class IsolatedApp:
             setattr(dashboard, n, v)
         dashboard.floor._lease = None
         dashboard.listen_gate.reset()
-        dashboard.history.clear()
-        dashboard.history.extend(self._saved_history)
+        dashboard.brain.forget()
+        dashboard.brain.history.extend(self._saved_history)
         self._tmpdir.cleanup()
         super().tearDown()

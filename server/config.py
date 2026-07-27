@@ -52,6 +52,7 @@ class Models(BaseModel):
     llm: str
     llm_max_tokens: int
     tool_rounds: int
+    history_turns: int = 20      # conversation turns kept; bounds cost/latency growth
     stt: str
     stt_language: str
     tts: str

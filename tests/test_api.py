@@ -266,10 +266,10 @@ class ExtensionSanitising(unittest.TestCase):
 class Memory(ApiBase):
 
     def test_reset_clears_conversation_history(self):
-        dashboard.history.extend([{"role": "user", "content": "x"},
-                                  {"role": "assistant", "content": "y"}])
+        dashboard.brain.history.extend([{"role": "user", "content": "x"},
+                                        {"role": "assistant", "content": "y"}])
         self.assertEqual(self.client.post("/api/reset_memory").json(), {"ok": True})
-        self.assertEqual(dashboard.history, [])
+        self.assertEqual(dashboard.brain.history, [])
 
 
 class Converse(ApiBase):

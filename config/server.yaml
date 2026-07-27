@@ -24,6 +24,7 @@ models:
   llm: "claude-haiku-4-5-20251001"   # fastest measured; overrideable here
   llm_max_tokens: 500
   tool_rounds: 8                      # max Claude tool-call rounds per turn
+  history_turns: 20                   # conversation turns remembered (bounds cost/latency)
   stt: "whisper-1"
   stt_language: "en"
   tts: "gpt-4o-mini-tts"
