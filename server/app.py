@@ -8,17 +8,21 @@ broadcasts a structured event for every step so the browser shows it all live.
 Run:  ./.venv/bin/python dashboard.py      (serves http://127.0.0.1:8000)
 """
 import asyncio
+import atexit
 import audioop
 import datetime
 import glob
+import itertools
 import json
-import os
 import random
 import re
+import shutil
 import socket
 import subprocess
+import tempfile
 import time
 import wave
+from pathlib import Path
 import anthropic
 import openai
 import uvicorn
@@ -74,6 +78,33 @@ DEBUG = cfg.server.debug
 def _dbg(msg):
     if DEBUG:
         print(msg)
+
+
+# ---------- temp audio scratch space ----------
+# Every stage writes a UNIQUE filename inside one private directory, then deletes it
+# when done. Previously a handful of fixed paths were shared: /api/play_audio converted
+# into /tmp/dash_music.wav — the very path the music player loads each track through —
+# and both listening paths wrote /tmp/dash_rec.wav, so a dashboard turn overlapping a
+# hardware button turn could read audio the other stage was mid-write on.
+SCRATCH_DIR = Path(tempfile.mkdtemp(prefix="aria-"))
+_scratch_seq = itertools.count()
+atexit.register(lambda: shutil.rmtree(SCRATCH_DIR, ignore_errors=True))
+
+
+def _scratch(name, ext="wav"):
+    """A fresh unique path in the private scratch dir, e.g. <tmp>/aria-x/rec-7.wav."""
+    return str(SCRATCH_DIR / ("%s-%d.%s" % (name, next(_scratch_seq), ext)))
+
+
+def _discard(*paths):
+    """Delete scratch files once their audio has been played or decoded into memory,
+    so a long session can't fill the disk (a 5-minute track is ~10 MB as 16k mono WAV)."""
+    for p in paths:
+        if p:
+            try:
+                Path(p).unlink()
+            except OSError:
+                pass
 
 
 VOICE = cfg.server.models.tts_voice
@@ -251,18 +282,21 @@ _HALLUCINATIONS = {"", "thank you", "thanks", "thank you so much", "thanks for w
 
 
 def _transcribe(wav):
-    mono = "/tmp/dash_in_mono.wav"
-    subprocess.run(["afconvert", "-f", "WAVE", "-d", "LEI16@16000", "-c", "1", wav, mono], check=True)
-    # the board mic runs quiet — normalize the level up so Whisper hears it clearly
-    _wf = wave.open(mono, "rb"); pcm = _wf.readframes(_wf.getnframes()); _wf.close()
-    peak = audioop.max(pcm, 2) or 1
-    rms = audioop.rms(pcm, 2)                 # pre-normalization loudness (real speech ~200+)
-    if 0 < peak < 22000:
-        pcm = audioop.mul(pcm, 2, min(15.0, 22000.0 / peak))
-        _wf = wave.open(mono, "wb"); _wf.setnchannels(1); _wf.setsampwidth(2)
-        _wf.setframerate(16000); _wf.writeframes(pcm); _wf.close()
-    with open(mono, "rb") as f:
-        text = oai.audio.transcriptions.create(model=STT_MODEL, file=f, language=STT_LANGUAGE).text.strip()
+    mono = _scratch("in_mono")
+    try:
+        subprocess.run(["afconvert", "-f", "WAVE", "-d", "LEI16@16000", "-c", "1", wav, mono], check=True)
+        # the board mic runs quiet — normalize the level up so Whisper hears it clearly
+        _wf = wave.open(mono, "rb"); pcm = _wf.readframes(_wf.getnframes()); _wf.close()
+        peak = audioop.max(pcm, 2) or 1
+        rms = audioop.rms(pcm, 2)                 # pre-normalization loudness (real speech ~200+)
+        if 0 < peak < 22000:
+            pcm = audioop.mul(pcm, 2, min(15.0, 22000.0 / peak))
+            _wf = wave.open(mono, "wb"); _wf.setnchannels(1); _wf.setsampwidth(2)
+            _wf.setframerate(16000); _wf.writeframes(pcm); _wf.close()
+        with open(mono, "rb") as f:
+            text = oai.audio.transcriptions.create(model=STT_MODEL, file=f, language=STT_LANGUAGE).text.strip()
+    finally:
+        _discard(mono)
     if (peak < 700 or rms < 90) and _norm(text) in _HALLUCINATIONS:
         return ""                            # near-silent clip + canned phrase = hallucination
     return text
@@ -678,10 +712,10 @@ def _tool_speak_text(inp):
         return "The device is busy playing something — try again in a moment."
     try:
         raw = gemini_tts.synthesize(text, voice=inp.get("voice"), style=inp.get("style"))
-        final = "/tmp/dash_speak.wav"
+        final = _scratch("speak")
         subprocess.run(["afconvert", "-f", "WAVE", "-d", "LEI16@16000", "-c", "1", raw, final],
                        check=True)
-        _queue_speech(final)
+        _queue_speech(final)        # _play_pending_speech plays it, then discards it
         return "Ready — I'll say that on the speaker right after this."
     except Exception as e:
         return "Sorry, I couldn't generate that voice clip (%s)." % e
@@ -788,13 +822,16 @@ def _tts_wav(text, instructions=None, slot=""):
     """Generate speech and return a 16 kHz mono WAV path (no playback). `slot` gives the
     temp files a unique suffix so a prefetched next sentence never clobbers the one
     currently playing (used by _speak_streaming)."""
-    raw, final = "/tmp/dash_tts%s.wav" % slot, "/tmp/dash_speech%s.wav" % slot
+    raw, final = _scratch("tts%s" % slot), _scratch("speech%s" % slot)
     instr = "Speak in a %s tone — natural, human and conversational." % (instructions or DEFAULT_DELIVERY)
-    with oai.audio.speech.with_streaming_response.create(
-        model=TTS_MODEL, voice=VOICE, input=text,
-        instructions=instr, response_format="wav") as r:
-        r.stream_to_file(raw)
-    subprocess.run(["afconvert", "-f", "WAVE", "-d", "LEI16@16000", "-c", "1", raw, final], check=True)
+    try:
+        with oai.audio.speech.with_streaming_response.create(
+            model=TTS_MODEL, voice=VOICE, input=text,
+            instructions=instr, response_format="wav") as r:
+            r.stream_to_file(raw)
+        subprocess.run(["afconvert", "-f", "WAVE", "-d", "LEI16@16000", "-c", "1", raw, final], check=True)
+    finally:
+        _discard(raw)          # the caller plays `final`, then discards it
     return final
 
 
@@ -831,11 +868,22 @@ async def _speak_streaming(text, delivery=None):
     head_wav = await asyncio.to_thread(_tts_wav, head, delivery, "_0")   # generated alongside tail
     _dbg("[TIMING] tts first-sentence=%.1fs" % (time.time() - _t))
     await set_state("speaking")             # first clip is ready — the device speaks NOW
-    await _play_with_viz(head_wav)          # first words out fast; the rest keeps generating
+    try:
+        await _play_with_viz(head_wav)       # first words out fast; the rest keeps generating
+    finally:
+        _discard(head_wav)
     if _interrupt:
-        tail_task.cancel()
+        # asyncio.to_thread can't truly abort the in-flight TTS call, so let it finish in
+        # the background and discard its clip. Cancelling only detaches the future — the
+        # thread still writes the file, which would then leak.
+        tail_task.add_done_callback(
+            lambda t: _discard(None if t.cancelled() or t.exception() else t.result()))
         return
-    await _play_with_viz(await tail_task)
+    tail_wav = await tail_task
+    try:
+        await _play_with_viz(tail_wav)
+    finally:
+        _discard(tail_wav)
 
 
 def _wav_levels(path, fps=30, punch=False):
@@ -898,7 +946,10 @@ async def _speak(text, delivery=None):
     wav = await asyncio.to_thread(_tts_wav, text, delivery)
     _dbg("[TIMING] tts+afconvert=%.1fs" % (time.time() - _t)); _t = time.time()
     await set_state("speaking")             # audio is ready — the device speaks NOW
-    await _play_with_viz(wav)
+    try:
+        await _play_with_viz(wav)
+    finally:
+        _discard(wav)
     _dbg("[TIMING] play=%.1fs" % (time.time() - _t))
 
 
@@ -922,6 +973,7 @@ async def _play_pending_speech():
     except Exception as e:
         await emit("error", msg="speak_text: %s" % e)
     finally:
+        _discard(path)
         _dispatching = False
         await set_state("idle")
 
@@ -933,9 +985,6 @@ async def _play_pending_speech():
 # values — from the dashboard buttons/API or the music_control tool — and are consumed by
 # the player between chunks. On-device K2 during music closes the socket (barge-in) → we
 # stop the music so the button loop can pick up the press as a talk turn.
-MUSIC_WAV = "/tmp/dash_music.wav"
-
-
 def _music_state():
     artist = title = None
     art = False
@@ -1127,16 +1176,23 @@ async def _music_player():
                 break
             _music_current = nxt
             path, name = nxt
+            # Decode into memory, then drop the scratch WAV immediately: playback streams
+            # from `pcm`, so the file only needs to exist for this load. (It used to be one
+            # shared path that /api/play_audio also wrote, which could swap a track's audio
+            # between the decode and the levels pass.)
+            wav = _scratch("music")
             try:
                 await asyncio.to_thread(subprocess.run,
-                    ["afconvert", "-f", "WAVE", "-d", "LEI16@16000", "-c", "1", path, MUSIC_WAV],
+                    ["afconvert", "-f", "WAVE", "-d", "LEI16@16000", "-c", "1", path, wav],
                     check=True)
-                pcm = await asyncio.to_thread(boardctl._wav_pcm, MUSIC_WAV)
+                pcm = await asyncio.to_thread(boardctl._wav_pcm, wav)
                 pcm = await asyncio.to_thread(_normalize_pcm, pcm)   # even out volume between tracks
-                levels = await asyncio.to_thread(_wav_levels, MUSIC_WAV, 30, True)
+                levels = await asyncio.to_thread(_wav_levels, wav, 30, True)
             except Exception as e:
                 await emit("error", msg="music: %s" % e)
                 continue
+            finally:
+                _discard(wav)
             _music_total = max(1, len(pcm))
             await emit("info", msg="♪ playing %s" % name)
             await _emit_nowplaying()
@@ -1395,14 +1451,17 @@ async def _listen_once():
             await emit("error", msg="gemini ears failed (%s) — using fallback VAD" % e)
 
     # Fallback: on-board energy VAD + OpenAI Whisper.
-    wav = "/tmp/dash_rec.wav"
-    res = await asyncio.to_thread(boardctl.rec_wav_vad, wav, 15, SILENCE_MS, 6000,
-                                  on_level, should_stop, not in_call)
-    await emit("level", v=0)
-    if not res.get("heard"):
-        return ""
-    await set_state("thinking")
-    text = await asyncio.to_thread(_transcribe, wav)
+    wav = _scratch("rec_vad")
+    try:
+        res = await asyncio.to_thread(boardctl.rec_wav_vad, wav, 15, SILENCE_MS, 6000,
+                                      on_level, should_stop, not in_call)
+        await emit("level", v=0)
+        if not res.get("heard"):
+            return ""
+        await set_state("thinking")
+        text = await asyncio.to_thread(_transcribe, wav)
+    finally:
+        _discard(wav)
     return text or ""
 
 
@@ -1501,13 +1560,16 @@ async def _listen_fast():
         except Exception:
             pass
 
-    wav = "/tmp/dash_rec.wav"
-    res = await asyncio.to_thread(boardctl.rec_ptt, wav, 15, 1200, on_level, lambda: _stop_listen)
-    await emit("level", v=0)
-    if res.get("dur", 0) < 0.4:                # essentially nothing captured
-        return ""
-    await set_state("thinking")
-    return (await asyncio.to_thread(_transcribe, wav)) or ""   # Whisper decides
+    wav = _scratch("rec_ptt")
+    try:
+        res = await asyncio.to_thread(boardctl.rec_ptt, wav, 15, 1200, on_level, lambda: _stop_listen)
+        await emit("level", v=0)
+        if res.get("dur", 0) < 0.4:                # essentially nothing captured
+            return ""
+        await set_state("thinking")
+        return (await asyncio.to_thread(_transcribe, wav)) or ""   # Whisper decides
+    finally:
+        _discard(wav)
 
 
 async def _button_converse():
@@ -1847,30 +1909,49 @@ async def api_disconnect():
     return {"ok": True, "connected": False}
 
 
+def _safe_ext(ext, default="bin"):
+    """Sanitise the caller-supplied source extension before it lands in a filename.
+    It used to be concatenated straight into a path, so `?ext=../../evil` wrote outside
+    the scratch directory. Only a short alphanumeric suffix is meaningful to afconvert."""
+    ext = (ext or "").strip().lstrip(".").lower()
+    return ext if (ext.isalnum() and 0 < len(ext) <= 5) else default
+
+
 @app.post("/api/play_audio")
 async def api_play_audio(request: Request):
     """Play an uploaded audio file (mp3/m4a/wav/…) through the board with live
     visualisation. Body is the raw file bytes; ?ext= sets the source extension."""
-    ext = request.query_params.get("ext", "bin")
+    global _interrupt, _dispatching
+    ext = _safe_ext(request.query_params.get("ext"))
     name = request.query_params.get("name", "audio")
     raw = await request.body()
     if not raw:
         return JSONResponse({"error": "empty body"}, status_code=400)
-    src, final = "/tmp/dash_music_in." + ext, "/tmp/dash_music.wav"
+    if _dispatching:
+        # Half-duplex: music/speech already owns the board. Say so instead of streaming
+        # a second source on top of it (both used to convert into the same scratch WAV).
+        return JSONResponse({"ok": False, "busy": True,
+                             "error": "device is already playing — stop it first"},
+                            status_code=503)
+    src, final = _scratch("upload", ext), _scratch("upload_pcm")
     with open(src, "wb") as f:
         f.write(raw)
-    global _interrupt
     _interrupt = False
+    _dispatching = True          # claim the board so the poll loops stand down
     await emit("info", msg="♪ playing %s (%d KB)" % (name, len(raw) // 1024))
     await set_state("speaking")
     try:
         await asyncio.to_thread(
             subprocess.run,
             ["afconvert", "-f", "WAVE", "-d", "LEI16@16000", "-c", "1", src, final],
+            check=True,
         )
         await _play_with_viz(final)
     except Exception as e:
         await emit("error", msg="audio: %s" % e)
+    finally:
+        _discard(src, final)
+        _dispatching = False
     await set_state("idle")
     return {"ok": True}
 
