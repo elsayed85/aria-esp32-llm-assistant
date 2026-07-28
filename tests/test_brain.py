@@ -259,6 +259,63 @@ class ToolRounds(unittest.TestCase):
         self.assertEqual(b.states.transitions, [])
 
 
+class SpokenTextSurvivesToolRounds(unittest.TestCase):
+    """What the model said in a tool round must not be lost when it says nothing after.
+
+    This was heard on the device rather than found in a test: asking Aria to hang up produced
+    "sorry, I got a little tangled up there" instead of a sign-off. `end_call`'s own description
+    asks for the sign-off in the same message as the call, and once the tool result comes back
+    there is nothing left to add — so the final round was empty and the apology below was all
+    that was left to speak.
+    """
+
+    def _end_call_turn(self, final):
+        """The sign-off and the tool call in one message, then `final` after the tool result."""
+        return _Client(_Resp([_Text("((warm and brief)) Goodbye, talk soon!"),
+                             _ToolUse("end_call")], stop_reason="tool_use"),
+                       final)
+
+    def test_a_sign_off_beside_the_tool_call_is_what_gets_spoken(self):
+        b = make_brain(self._end_call_turn(_Resp([])))
+        self.assertEqual(b.reply("hang up"), ("Goodbye, talk soon!", "warm and brief"))
+
+    def test_whitespace_after_the_tool_counts_as_nothing_said(self):
+        b = make_brain(self._end_call_turn(_Resp([_Text("  \n ")])))
+        self.assertEqual(b.reply("hang up")[0], "Goodbye, talk soon!")
+
+    def test_a_real_follow_up_still_wins(self):
+        """The carried text is a fallback, not a preference — a preamble must never
+        replace the answer that came after it."""
+        c = _Client(_Resp([_Text("Let me check that.")], stop_reason="tool_use"),
+                    _Resp([_Text("It's noon.")]))
+        self.assertEqual(make_brain(c).reply("time?")[0], "It's noon.")
+
+    def test_the_cue_carries_out_of_a_tool_round(self):
+        """The cue is emitted once for the whole turn, and just as often lands in front of
+        the tool call as in front of the reply."""
+        c = _Client(_Resp([_Text("((calm and dry))")], stop_reason="tool_use"),
+                    _Resp([_Text("It's noon.")]))
+        self.assertEqual(make_brain(c).reply("time?"), ("It's noon.", "calm and dry"))
+
+    def test_the_round_budget_running_out_speaks_the_last_thing_said(self):
+        c = _Client(_Resp([_Text("Checking the weather now."), _ToolUse("get_time")],
+                          stop_reason="tool_use"))
+        b = make_brain(c)
+        self.assertEqual(b.reply("weather?")[0], "Checking the weather now.")
+        self.assertEqual(len(c.calls), b.tool_rounds)     # still bounded
+
+    def test_a_turn_with_no_prose_anywhere_still_apologises(self):
+        """The apology is the last resort, and it is still reachable: this turn is a pure
+        tool call followed by an empty answer, so there is genuinely nothing to say."""
+        c = _Client(_Resp([_ToolUse("get_time")], stop_reason="tool_use"), _Resp([]))
+        self.assertEqual(make_brain(c).reply("time?")[0], FALLBACK_REPLY)
+
+    def test_the_spoken_text_is_what_gets_remembered(self):
+        b = make_brain(self._end_call_turn(_Resp([])))
+        b.reply("hang up")
+        self.assertEqual(b.history[-1], {"role": "assistant", "content": "Goodbye, talk soon!"})
+
+
 class ApiFailure(unittest.TestCase):
     """A dead uplink must fail fast with something speakable, and not poison memory."""
 

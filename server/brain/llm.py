@@ -168,7 +168,7 @@ class Brain:
         """
         delivery = self.default_delivery
         messages = self.history + [{"role": "user", "content": text}]
-        reply = FALLBACK_REPLY
+        said = ""                    # the newest thing the model has actually said, any round
         using_tools = False          # ring goes orange while a tool / web search runs
         try:
             for round_no in range(self.tool_rounds):     # bounded: never loop forever
@@ -177,6 +177,15 @@ class Brain:
                 if response.stop_reason in ("pause_turn", "tool_use") and not using_tools:
                     using_tools = True
                     self.states.set_threadsafe("tool")
+                # Every round's text is kept, not just the last one's. The model routinely puts
+                # its whole spoken reply in the SAME message as a tool call — end_call is the
+                # clearest case, since its own description asks for a sign-off there — and then
+                # has nothing to add once the tool result comes back. Keeping only the final
+                # round meant that turn ended with an empty response and the apology below, so
+                # "goodbye, talk soon" became "sorry, I got a little tangled up there".
+                spoken, delivery = self._spoken(response, delivery)
+                if spoken:
+                    said = spoken
                 if response.stop_reason == "pause_turn":
                     # A server-side tool (web search) paused the turn; resend to continue.
                     messages.append({"role": "assistant", "content": response.content})
@@ -184,7 +193,6 @@ class Brain:
                 if response.stop_reason == "tool_use":
                     messages.extend(self._run_tools(response))
                     continue
-                reply, delivery = self._finish(response, delivery)
                 break
         except anthropic.APIError as e:
             # No or poor uplink (timeout, connection, 5xx). Fail fast with something we can
@@ -195,6 +203,10 @@ class Brain:
         finally:
             if using_tools:
                 self.states.set_threadsafe("thinking")   # back to amber after tools
+        # The apology is the true last resort: the model said nothing at all this turn, in any
+        # round. Anything it did say — even a "let me check that" left stranded by a tool round
+        # that never produced a follow-up — is closer to an answer than an apology is.
+        reply = said or FALLBACK_REPLY
         self._remember(text, reply)
         return reply, delivery
 
@@ -251,17 +263,25 @@ class Brain:
         return [{"role": "assistant", "content": response.content},
                 {"role": "user", "content": results}]
 
-    def _finish(self, response, delivery):
-        """Extract the spoken text and its delivery cue from a final response."""
+    def _spoken(self, response, delivery):
+        """The spoken text in one response, and the delivery cue in force after it.
+
+        Returns ``("", delivery)`` when the response has no prose at all — a pure tool call, or
+        a turn the model ended without saying anything. The caller decides what an empty round
+        means; that judgement doesn't belong in here.
+
+        The cue is carried out as well as in because it applies to the whole turn: the model
+        emits it once, and it is just as likely to arrive in front of a tool call as in front of
+        the reply itself.
+        """
         text = "".join(b.text for b in response.content if b.type == "text").strip()
-        reply = text or FALLBACK_REPLY
         # The cue marks the start of the spoken reply. After a server tool the model may
         # emit filler before it, so search anywhere and drop everything up to it.
-        m = CUE.search(reply)
+        m = CUE.search(text)
         if m:
             delivery = m.group(1).strip()
-            reply = reply[m.end():].strip()
-        return reply, delivery
+            text = text[m.end():].strip()
+        return text, delivery
 
 
 __all__ = ["Brain", "FirstSentence", "CUE", "CUE_GRACE_CHARS", "FALLBACK_REPLY",
