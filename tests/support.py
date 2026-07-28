@@ -3,7 +3,7 @@
 Since server/aria.py made "the assistant" constructible, a test no longer borrows the live
 objects and puts them back — it builds its own. Each one gets a fresh board client, an empty
 conversation, an alerts file in a temp dir, and no Gemini, so nothing here can reach the
-network, the board, or the real alerts.json no matter what it does.
+network, the board, or the real state database no matter what it does.
 """
 import contextlib
 import tempfile
@@ -25,12 +25,16 @@ def no_audio(*a, **kw):
 
 
 def make_aria(**kwargs):
-    """An Aria wired for tests: stub clients, no Gemini, alerts in a temp dir."""
+    """An Aria wired for tests: stub clients, no Gemini, its own state database."""
     kwargs.setdefault("oai", StubClient())
     kwargs.setdefault("claude", StubClient())
     kwargs.setdefault("tts", None)
     kwargs.setdefault("ears", None)      # so listening uses the board VAD path
-    kwargs.setdefault("alerts_path", Path(tempfile.mkdtemp()) / "alerts.json")
+    # Never the live aria.db: a test that saves a memory or a timer must not leak into the real
+    # assistant. The stub OpenAI client has no `embeddings`, so recall falls back to word
+    # matching — which is exactly the degraded path worth exercising by default.
+    tmp = Path(tempfile.mkdtemp())
+    kwargs.setdefault("db_path", tmp / "aria.db")
     return Aria(cfg, **kwargs)
 
 
@@ -64,7 +68,7 @@ class IsolatedApp:
         super().setUp()
         self._tmpdir = tempfile.TemporaryDirectory()
         self.board_calls = []
-        self.aria = make_aria(alerts_path=Path(self._tmpdir.name) / "alerts.json")
+        self.aria = make_aria(db_path=Path(self._tmpdir.name) / "aria.db")
         self.aria.board.command = self._dead_board
         self.aria.board.probe = lambda *a, **kw: False
         self.aria.recorder.record_vad = no_audio

@@ -27,7 +27,7 @@ class Brain:
     """
 
     def __init__(self, client, tools, states, model, max_tokens, tool_rounds,
-                 system, default_delivery, tz, city, max_turns=20, debug=None):
+                 system, default_delivery, tz, city, max_turns=20, debug=None, memory=None):
         self.client = client
         self.tools = tools
         self.states = states
@@ -41,10 +41,18 @@ class Brain:
         self.max_turns = max_turns
         self._debug = debug or (lambda msg: None)
         self.history = []
+        # Long-term memory, which is a different thing from `history` below: durable facts about
+        # the user rather than a transcript. Optional, so a Brain can still be built without one.
+        self.memory = memory
 
     # ---------- memory ----------
     def forget(self):
-        """Start a new conversation (BOOT button / dashboard reset)."""
+        """Start a new conversation (BOOT button / dashboard reset).
+
+        Clears the *transcript* only. What the assistant knows about you is not part of this
+        conversation and survives — otherwise the BOOT button would silently be a factory reset,
+        and "start a new conversation" would mean "forget who I am".
+        """
         self.history.clear()
 
     def _remember(self, text, reply):
@@ -63,20 +71,25 @@ class Brain:
 
     # ---------- prompt ----------
     def system_prompt(self):
-        """The system prompt plus a live clock line, rebuilt every turn.
+        """The system prompt, a live clock line, and the newest long-term memories.
 
-        Without this the model has no idea what "now" is, which it needs for "in a minute",
-        "an hour from now", "set an alarm for the morning", and so on.
+        All rebuilt every turn. Without the clock the model has no idea what "now" is, which it
+        needs for "in a minute", "an hour from now", "set an alarm for the morning". The memories
+        are injected rather than left to the ``recall`` tool because a fact the model has to
+        remember to go and look up is a fact it will forget to use.
         """
+        prompt = self.system
         try:
             from zoneinfo import ZoneInfo
             now = datetime.datetime.now(ZoneInfo(self.tz))
+            stamp = now.strftime("%A, %B %d %Y, %I:%M %p").replace(" 0", " ")
+            prompt += (" Right now it is %s in %s (%s); use this as the current "
+                       "local time whenever you need to know 'now'." % (stamp, self.city, self.tz))
         except Exception:
-            return self.system
-        stamp = now.strftime("%A, %B %d %Y, %I:%M %p").replace(" 0", " ")
-        return self.system + (" Right now it is %s in %s (%s); use this as the current "
-                              "local time whenever you need to know 'now'."
-                              % (stamp, self.city, self.tz))
+            pass
+        if self.memory is not None:
+            prompt += self.memory.prompt_block()
+        return prompt
 
     # ---------- one turn ----------
     def reply(self, text):

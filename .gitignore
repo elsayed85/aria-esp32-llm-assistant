@@ -18,8 +18,12 @@ __pycache__/
 .mypy_cache/
 
 # ─── Runtime state / data (regenerated at runtime) ────────────────────────
-alerts.json
 conversation.json
+# The state database: pending alerts + long-term memories (server/store.py). Runtime state,
+# and it contains what the user has asked the assistant to remember — never commit it.
+aria.db
+aria.db-wal
+aria.db-shm
 *.log
 
 # ─── Large binaries (re-downloadable / not source) ────────────────────────

@@ -23,7 +23,8 @@ def build(**kwargs):
     kwargs.setdefault("claude", _Client())
     kwargs.setdefault("tts", None)
     kwargs.setdefault("ears", None)
-    kwargs.setdefault("alerts_path", Path(tempfile.mkdtemp()) / "alerts.json")
+    tmp = Path(tempfile.mkdtemp())
+    kwargs.setdefault("db_path", tmp / "aria.db")            # never the live state database
     return Aria(cfg, **kwargs)
 
 
@@ -112,7 +113,7 @@ class Tools(unittest.TestCase):
         "search_music_library", "play_music", "play_playlist", "music_control",
         "add_to_library", "set_light", "set_brightness", "set_volume", "chime",
         "speak_text", "set_timer", "set_alarm", "set_reminder", "list_alerts",
-        "cancel_alert", "end_call",
+        "cancel_alert", "end_call", "remember", "recall", "forget",
     }
 
     def test_every_tool_is_registered_once(self):
@@ -157,10 +158,19 @@ class Isolation(unittest.TestCase):
         self.assertFalse(b.presence.connected)
         self.assertEqual(b.board.host, cfg.device.board_ip)
 
-    def test_the_alerts_file_can_be_pointed_somewhere_harmless(self):
-        """A test run must never rewrite the live alerts.json."""
-        path = Path(tempfile.mkdtemp()) / "elsewhere.json"
-        self.assertEqual(build(alerts_path=path).scheduler.path, path)
+    def test_the_state_database_can_be_pointed_somewhere_harmless(self):
+        """A test run must never write to the live aria.db."""
+        path = Path(tempfile.mkdtemp()) / "elsewhere.db"
+        aria = build(db_path=path)
+        self.assertEqual(aria.db.path, path)
+        # And it really is one database: both stores hold the same handle, which is the whole
+        # point of moving off separate files.
+        self.assertIs(aria.scheduler.db, aria.db)
+        self.assertIs(aria.memory.db, aria.db)
+
+    def test_state_databases_are_separate(self):
+        a, b = build(), build()
+        self.assertNotEqual(a.db.path, b.db.path)
 
 
 class Lifecycle(unittest.IsolatedAsyncioTestCase):

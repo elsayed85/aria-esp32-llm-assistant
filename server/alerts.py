@@ -10,8 +10,8 @@ on the dashboard) silences it at once.
 """
 import asyncio
 import datetime
-import json
 import re
+import sqlite3
 import time
 
 from server import session as sess
@@ -68,21 +68,25 @@ def clock_delay(spoken, tz):
 
 
 class AlertScheduler:
-    """Owns the pending set, the sounding set, and the persistence file.
+    """Owns the pending set, the sounding set, and their rows in the state database.
 
     ``speak`` is injected (an ``async (lease, text, delivery)`` callable) so the scheduler
     doesn't own text-to-speech; ``floor`` is the device floor, so each ping serialises
     against replies and calls instead of talking over them.
     """
 
-    def __init__(self, bus, states, board, floor, speak, path,
-                 pings=3, gap=18, tz="UTC"):
+    def __init__(self, bus, states, board, floor, speak, db,
+                 pings=3, gap=18, tz="UTC", clock=None):
         self.bus = bus
         self.states = states
         self.board = board
         self.floor = floor
         self.speak = speak
-        self.path = path
+        #: the shared state database (server/store.py) — the only place alerts are persisted
+        self.db = db
+        # The board's RTC alarm, mirrored so a pending alert can ring with this process gone.
+        # Optional: without it everything below behaves exactly as it did before.
+        self.clock = clock
         self.pings = pings          # gentle attention pings when an alert fires
         self.gap = gap              # seconds between pings; self-stops after the last
         self.tz = tz
@@ -94,6 +98,28 @@ class AlertScheduler:
     def bind(self, loop):
         """Remember the main loop so worker threads (tool handlers) can arm alerts."""
         self._loop = loop
+
+    # ---------- the board's own alarm ----------
+    def mirror_soon(self):
+        """Re-point the board's alarm at the soonest pending alert, off the caller's thread.
+
+        The telemetry poller does this on its own cadence too, so this is about promptness
+        rather than correctness — and promptness cuts both ways: an alert armed now should be
+        survivable immediately, and one just cancelled should stop being able to ring the device
+        without waiting for the next poll.
+
+        It never blocks the caller. Tools run on worker threads and would otherwise wait out a
+        board round trip before answering, and ``cancel_all`` runs on the event loop, where a
+        blocking socket write is much worse than a slow one.
+        """
+        if self.clock is None or self._loop is None:
+            return
+        asyncio.run_coroutine_threadsafe(self._mirror(), self._loop)
+
+    async def _mirror(self):
+        pending = self.sorted_pending()
+        await asyncio.to_thread(self.clock.mirror,
+                                pending[0]["fire_at"] if pending else None)
 
     @property
     def any_ringing(self):
@@ -228,29 +254,42 @@ class AlertScheduler:
 
     # ---------- persistence ----------
     def save(self):
-        """Best-effort: losing the file must never break a turn."""
+        """Best-effort: losing this must never break a turn.
+
+        Also the one place every mutation passes through — scheduling, cancelling, cancelling
+        everything, an alert firing, and reloading after a restart all call it — so it is where
+        the board's alarm gets re-pointed at whatever is now soonest.
+
+        The whole pending set is rewritten rather than diffed. There are never more than a handful
+        of alerts, and one transaction that always leaves the table matching memory is worth more
+        than the microseconds a diff would save.
+        """
         try:
-            self.path.write_text(json.dumps({"seq": self._seq,
-                                             "alerts": list(self.pending.values())}))
-        except OSError:
-            pass
+            with self.db.connect() as conn:
+                conn.execute("DELETE FROM alerts")
+                conn.executemany(
+                    "INSERT INTO alerts (id, fire_at, label) VALUES (?, ?, ?)",
+                    [(a["id"], a["fire_at"], a["label"]) for a in self.pending.values()])
+        except sqlite3.Error as e:
+            print("alert save failed: %s" % e)
+        # Kept even when nothing is pending: ids are read out loud ("cancel number 2"), so
+        # reusing one after a cancel would be confusing across a restart.
+        self.db.set_meta("alert_seq", self._seq)
+        self.mirror_soon()
 
     def load(self):
-        """Reload persisted alerts and re-arm the ones still in the future; anything
-        already past fires ~immediately. Call once the loop is running."""
-        try:
-            data = json.loads(self.path.read_text())
-        except (OSError, ValueError):
-            return
-        self._seq = max(self._seq, int(data.get("seq", 0) or 0))
+        """Re-arm persisted alerts. Anything already past fires ~immediately.
+
+        Call once the loop is running.
+        """
+        self._seq = max(self._seq, self.db.get_meta("alert_seq", 0))
         now = time.time()
-        for a in data.get("alerts", []):
-            try:
-                aid, fire_at, label = int(a["id"]), float(a["fire_at"]), a["label"]
-            except (KeyError, TypeError, ValueError):
-                continue                        # skip one bad entry, keep the rest
-            self.pending[aid] = {"id": aid, "fire_at": fire_at, "label": label}
-            asyncio.create_task(self._run(aid, max(1.0, fire_at - now)))
+        for row in self.db.query("SELECT id, fire_at, label FROM alerts ORDER BY fire_at"):
+            aid = int(row["id"])
+            self.pending[aid] = {"id": aid, "fire_at": float(row["fire_at"]),
+                                 "label": row["label"]}
+            self._seq = max(self._seq, aid)
+            asyncio.create_task(self._run(aid, max(1.0, float(row["fire_at"]) - now)))
         self.save()
 
 

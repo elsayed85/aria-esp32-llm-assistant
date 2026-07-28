@@ -3,7 +3,7 @@ persistence — and the five tools that drive them.
 
 AlertScheduler is exercised directly with stub collaborators, so there is no board, no TTS
 and no WebSocket. The persistence file always points at a temp dir, so a test run can
-never clobber the live alerts.json.
+never clobber the live state database.
 """
 import asyncio
 import json
@@ -14,6 +14,7 @@ from pathlib import Path
 
 from server import session as sess
 from server.alerts import AlertScheduler, clock_delay, spoken_duration
+from server.store import Database
 from server.tools import ToolRegistry, alert_tools
 
 TZ = "Europe/Berlin"
@@ -111,7 +112,8 @@ class SchedulerBase(unittest.IsolatedAsyncioTestCase):
 
     async def asyncSetUp(self):
         self._tmp = tempfile.TemporaryDirectory()
-        self.path = Path(self._tmp.name) / "alerts.json"
+        self.db = Database(Path(self._tmp.name) / "aria.db")
+        self.db.setup()
         self.bus = _StubBus()
         self.states = _StubStates()
         self.board = _StubBoard()
@@ -121,7 +123,7 @@ class SchedulerBase(unittest.IsolatedAsyncioTestCase):
             self.spoken.append(text)
 
         self.sched = AlertScheduler(self.bus, self.states, self.board,
-                                    sess.DeviceFloor(), speak=speak, path=self.path,
+                                    sess.DeviceFloor(), speak=speak, db=self.db,
                                     pings=1, gap=0, tz=TZ)
         self.sched.bind(asyncio.get_running_loop())
 
@@ -156,7 +158,7 @@ class Scheduling(SchedulerBase):
     async def test_unbound_scheduler_cannot_arm(self):
         """No loop yet (server still starting) — refuse rather than crash."""
         detached = AlertScheduler(self.bus, self.states, self.board, sess.DeviceFloor(),
-                                  speak=None, path=self.path, tz=TZ)
+                                  speak=None, db=self.db, tz=TZ)
         self.assertIsNone(detached.schedule(60, "x"))
 
     async def test_delay_is_at_least_one_second(self):
@@ -356,13 +358,20 @@ class RingLifecycle(SchedulerBase):
 
 
 class Persistence(SchedulerBase):
+    """Pending alerts live in the shared SQLite state database (server/store.py).
 
-    async def test_save_writes_seq_and_alerts(self):
+    There is no other persisted form and no file fallback: one source of truth.
+    """
+
+    def rows(self):
+        return self.db.query("SELECT id, fire_at, label FROM alerts ORDER BY id")
+
+    async def test_save_writes_the_alert_and_the_id_counter(self):
         self.sched.schedule(300, "pasta timer is done.")
-        data = json.loads(self.path.read_text())
-        self.assertEqual(data["seq"], 1)
-        self.assertEqual(len(data["alerts"]), 1)
-        self.assertEqual(data["alerts"][0]["label"], "pasta timer is done.")
+        rows = self.rows()
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["label"], "pasta timer is done.")
+        self.assertEqual(self.db.get_meta("alert_seq"), 1)
 
     async def test_round_trip_restores_pending_alerts(self):
         self.sched.schedule(1800, "pasta timer is done.")
@@ -374,34 +383,25 @@ class Persistence(SchedulerBase):
         self.assertEqual(self.labels(), ["pasta timer is done."])
         self.assertEqual(self.sched._seq, saved_seq)      # ids never get reused
 
-    async def test_load_with_no_file_is_a_no_op(self):
+    async def test_cancelling_removes_the_row(self):
+        aid = self.sched.schedule(300, "x")
+        self.sched.cancel(aid)
+        self.assertEqual(self.rows(), [])
+
+    async def test_load_on_an_empty_database_is_a_no_op(self):
         self.sched.load()
         self.assertEqual(self.sched.pending, {})
-
-    async def test_corrupt_file_is_ignored_not_fatal(self):
-        self.path.write_text("{not json")
-        self.sched.load()
-        self.assertEqual(self.sched.pending, {})
-
-    async def test_malformed_entries_are_skipped_individually(self):
-        self.path.write_text(json.dumps({"seq": 5, "alerts": [
-            {"id": 1, "fire_at": time.time() + 600, "label": "good"},
-            {"id": "nope", "label": "missing fire_at"},
-            {"garbage": True},
-        ]}))
-        self.sched.load()
-        self.assertEqual(self.labels(), ["good"])         # the good one survived
 
     async def test_a_past_due_alert_is_still_re_armed(self):
         """fire_at is absolute, so something that elapsed while the server was down
         must still go off rather than being silently dropped."""
-        self.path.write_text(json.dumps({"seq": 1, "alerts": [
-            {"id": 1, "fire_at": time.time() - 9999, "label": "overdue"}]}))
+        self.db.execute("INSERT INTO alerts (id, fire_at, label) VALUES (?, ?, ?)",
+                        (1, time.time() - 9999, "overdue"))
         self.sched.load()
         self.assertEqual(self.labels(), ["overdue"])
 
-    async def test_save_survives_an_unwritable_path(self):
-        self.sched.path = Path("/definitely/not/writable/alerts.json")
+    async def test_save_survives_an_unusable_database(self):
+        self.sched.db = Database(Path("/definitely/not/writable/aria.db"))
         self.sched.schedule(60, "x")           # must not raise
         self.assertEqual(self.labels(), ["x"])
 
@@ -420,9 +420,10 @@ class SchedulerTools(unittest.IsolatedAsyncioTestCase):
         async def speak(lease, text, delivery=None):
             pass
 
+        db = Database(Path(self._tmp.name) / "aria.db")
+        db.setup()
         self.sched = AlertScheduler(_StubBus(), _StubStates(), _StubBoard(),
-                                    sess.DeviceFloor(), speak=speak,
-                                    path=Path(self._tmp.name) / "a.json",
+                                    sess.DeviceFloor(), speak=speak, db=db,
                                     pings=1, gap=0, tz=TZ)
         self.sched.bind(asyncio.get_running_loop())
         self.tools = ToolRegistry(*alert_tools(self.sched, tz=TZ))

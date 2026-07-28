@@ -86,3 +86,7 @@ test: ## Run the smoke-test safety net (stdlib unittest, no hardware needed)
 .PHONY: test-tools
 test-tools: ## Live self-test of the keyless data sources (weather/time/holidays/trains)
 	$(PY) -m server.tools.sources
+
+.PHONY: bench
+bench: ## Measure the state database (per-turn prompt cost, alert writes, semantic recall)
+	$(PY) scripts/bench_store.py

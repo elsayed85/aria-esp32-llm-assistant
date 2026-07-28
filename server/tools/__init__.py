@@ -8,6 +8,7 @@ Layout:
   device.py   the board itself: mood light, brightness, volume, chime
   speech.py   speak_text — a Gemini voice clip in any language
   alerts.py   timers, alarms and reminders
+  memory.py   remember / recall / forget — facts that outlive the conversation
   call.py     end_call
   sources/    the data sources behind info.py: no schemas, no dispatch
 
@@ -26,6 +27,7 @@ from .call import EndCallTool
 from .device import (ChimeTool, SetBrightnessTool, SetLightTool, SetVolumeTool,
                      device_tools)
 from .info import HolidaysTool, TimeTool, TrainsTool, WeatherTool, info_tools
+from .memory import ForgetTool, RecallTool, RememberTool, memory_tools
 from .music import (AddToLibraryTool, MusicControlTool, PlayMusicTool, PlayPlaylistTool,
                     SearchMusicLibraryTool, music_tools)
 from .speech import SpeakTextTool
@@ -39,6 +41,7 @@ __all__ = ["Tool", "ServerTool", "FunctionTool", "ToolRegistry",
            "MusicControlTool", "AddToLibraryTool", "music_tools",
            "SetLightTool", "SetBrightnessTool", "SetVolumeTool", "ChimeTool",
            "device_tools",
+           "RememberTool", "RecallTool", "ForgetTool", "memory_tools",
            "SpeakTextTool",
            "SetTimerTool", "SetAlarmTool", "SetReminderTool", "ListAlertsTool",
            "CancelAlertTool", "alert_tools",

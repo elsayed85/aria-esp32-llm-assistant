@@ -12,6 +12,7 @@ Read it top to bottom and you have the dependency order:
   board, recorder, presence   the device: one TCP connection, the mic, and its reachability
   stt, speech, library        audio in, audio out, and what's on disk
   player                      music, which owns the device while it plays
+  db, memory                  the one SQLite state file, and durable facts about the user
   tools                       one class per tool, each given only what it needs
   brain                       the LLM loop and the conversation
   turns                       one interaction: listen -> think -> speak
@@ -36,14 +37,16 @@ from server.brain.turn import TurnRunner
 from server.bus import EventBus
 from server.buttons import ButtonWatcher
 from server.device import BoardClient, BoardRecorder, DevicePresence
+from server.memory import MemoryStore, openai_embedder
 from server.music.library import MusicLibrary
 from server.music.player import MusicPlayer
 from server.paths import ROOT
 from server.session import DeviceFloor, ListenGate
 from server.states import StateMachine
+from server.store import Database
 from server.telemetry import StatusPoller
 from server.tools import (EndCallTool, SpeakTextTool, ToolRegistry, WebSearchTool,
-                          alert_tools, device_tools, info_tools, music_tools)
+                          alert_tools, device_tools, info_tools, memory_tools, music_tools)
 
 # Optional: multilingual speech and Gemini's speech-aware VAD. Missing SDK or key degrades
 # to "the speak_text tool isn't offered" and "call mode uses the board's energy VAD".
@@ -63,14 +66,16 @@ except Exception as _ears_err:                                 # pragma: no cove
 # something we can speak instead of the SDK's default backoff hanging ~60s in silence.
 OPENAI_TIMEOUT = 30.0
 ANTHROPIC_TIMEOUT = 20.0
-ALERTS_FILE = ROOT / "alerts.json"
+#: The one state file. Pending alerts and long-term memories both live here — there is no other
+#: persisted state and no fallback format.
+STATE_DB = ROOT / "aria.db"
 
 
 class Aria:
     """One assistant: its services, its wiring, and its two background loops."""
 
     def __init__(self, cfg, oai=None, claude=None, tts=gemini_tts, ears=gemini_ears,
-                 alerts_path=ALERTS_FILE):
+                 db_path=STATE_DB):
         self.cfg = cfg
         srv, home, models, timing, voice = (cfg.server, cfg.server.home, cfg.server.models,
                                             cfg.server.timing, cfg.server.voice)
@@ -105,11 +110,21 @@ class Aria:
         self.player = MusicPlayer(self.board, self.library, self.bus, self.states,
                                   self.floor, in_call=lambda: self.call.active)
 
+        # One SQLite file for everything that has to outlive the process. Opened here, before
+        # the two stores that share it.
+        self.db = Database(db_path)
+        # Long-term memory: durable facts about the user, as distinct from the bounded
+        # conversation transcript the Brain keeps. Embeddings come from the OpenAI client
+        # already built above, so recall is semantic — and degrade to word matching if that
+        # call fails rather than taking the assistant down with them.
+        self.memory = MemoryStore(self.db, embed=openai_embedder(self.oai))
+
         self.tools = ToolRegistry(debug=self.debug)
         self.brain = Brain(self.claude, self.tools, self.states, models.llm,
                            models.llm_max_tokens, models.tool_rounds, cfg.system_prompt,
                            voice.default_delivery, tz=home.tz, city=home.city,
-                           max_turns=models.history_turns, debug=self.debug)
+                           max_turns=models.history_turns, debug=self.debug,
+                           memory=self.memory)
         self.turns = TurnRunner(self.brain, self.speech, self.stt, self.recorder, self.board,
                                 self.bus, self.states, self.floor, self.listen_gate,
                                 self.player, ears=ears, in_call=lambda: self.call.active,
@@ -118,9 +133,9 @@ class Aria:
                                self.listen_gate, max_empties=timing.call_max_empties,
                                btn_swallow=timing.btn_swallow)
         # `speak` is injected so the scheduler doesn't own text-to-speech; alerts persist to
-        # alerts.json so a restart doesn't silently drop a pending timer.
+        # the state database so a restart doesn't silently drop a pending timer.
         self.scheduler = AlertScheduler(self.bus, self.states, self.board, self.floor,
-                                        speak=self.turns.speak, path=alerts_path,
+                                        speak=self.turns.speak, db=self.db,
                                         pings=timing.alert_pings, gap=timing.alert_gap,
                                         tz=home.tz)
 
@@ -147,6 +162,7 @@ class Aria:
                 *music_tools(self.library, self.player, self.presence),
                 *device_tools(self.presence, self.bus),
                 *alert_tools(self.scheduler, tz=home.tz),
+                *memory_tools(self.memory),
                 # `tts` is None when the Gemini SDK or key is missing, which the tool
                 # reports as unavailable rather than being offered and then apologising.
                 SpeakTextTool(tts, self.presence, self.floor, self.player, self.turns),
@@ -162,6 +178,7 @@ class Aria:
         loop = asyncio.get_running_loop()
         self.bus.bind(loop)                     # let worker threads publish events
         self.states.configure(self.bus, loop, self.presence.command)   # transitions -> board
+        self.db.setup()                         # create the state file + schema (before load)
         self.scheduler.bind(loop)               # worker threads can arm alerts from tools
         self.scheduler.load()                   # re-arm alerts that outlived a restart
         self.tasks = [asyncio.create_task(self.poller.run()),
@@ -180,4 +197,4 @@ class Aria:
         await self.states.aclose()
 
 
-__all__ = ["Aria", "ALERTS_FILE"]
+__all__ = ["Aria", "STATE_DB"]
