@@ -16,6 +16,7 @@ runs on a small server (your Mac now → a Pi/cloud later).
 | [SERVER.md](SERVER.md) | `server/` the brain: the object graph, STT→LLM→TTS pipeline, tools, models, endpoints, **how to run** |
 | [RUNBOOK.md](RUNBOOK.md) | Operating it day-to-day + **troubleshooting** every gotcha we hit |
 | [DEPLOY.md](DEPLOY.md) | Making it **reliable & usable anywhere** — board-dials-home over WSS, Pi + Cloudflare Tunnel, phased plan |
+| [ESP-IDF-ASSESSMENT.md](ESP-IDF-ASSESSMENT.md) | Whether to leave MicroPython for **AEC / full duplex / on-device wake word** — what's blocked, what it'd cost, and when to revisit |
 | [../MASTERPLAN.md](../MASTERPLAN.md) | The roadmap: what's built and what's next (phases) |
 
 ## What it does today

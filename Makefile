@@ -8,9 +8,14 @@ MPREMOTE := $(VENV)/bin/mpremote
 ESPTOOL  := $(VENV)/bin/esptool.py
 PORT     ?= /dev/cu.usbmodem1101
 FIRMWARE ?= firmware/voice_server.py
+SUPERVISOR ?= firmware/main.py
 STATES   ?= firmware/states_gen.py
-BACKUP   ?= refs/main_backup.py
+# The last firmware known to have run on the board, pulled off it before the OTA work. Kept
+# current deliberately: `make rollback` is the USB escape hatch, and it is worthless if it
+# restores something ancient.
+BACKUP   ?= refs/board_main_20260728.py
 DASH_URL ?= http://127.0.0.1:8000
+BOARD_IP ?= $(shell $(PY) -c "import yaml;print(yaml.safe_load(open('config/device.yaml'))['board_ip'])")
 
 MP := $(MPREMOTE) connect $(PORT)
 
@@ -41,22 +46,35 @@ dashboard dash: ## Run the Aria server/dashboard (venv python, auto-loads .env) 
 .PHONY: check-states
 check-states: ## Regenerate firmware/states_gen.py from the state contract + syntax-check firmware
 	$(PY) scripts/gen_states.py
-	$(PY) -m py_compile $(FIRMWARE) $(STATES)
+	$(PY) -m py_compile $(FIRMWARE) $(SUPERVISOR) $(STATES)
 	@echo "states_gen.py regenerated; firmware syntax OK."
 
+# :main.py is the boot supervisor, NOT the server — it imports :voice_server.py and restores
+# the previous copy if a freshly-pushed one dies young. Both files have to be on the board.
 .PHONY: deploy redeploy
-deploy redeploy: check-states ## Copy firmware (+states_gen.py) -> board and reset
-	$(MP) fs cp $(FIRMWARE) :main.py
+deploy redeploy: check-states ## Copy firmware (+supervisor, states_gen.py) -> board and reset
+	$(MP) fs cp $(FIRMWARE) :voice_server.py
+	$(MP) fs cp $(SUPERVISOR) :main.py
 	$(MP) fs cp $(STATES) :states_gen.py
 	$(MP) reset
-	@echo "Deployed $(FIRMWARE) + states_gen.py as :main.py/:states_gen.py and reset."
+	@echo "Deployed $(FIRMWARE) -> :voice_server.py (+ :main.py supervisor, :states_gen.py) and reset."
 	@echo "Board re-enumerates in ~2-4s."
 
+.PHONY: push
+push: check-states ## Deploy over WiFi (no USB cable) via the board's PUSH command + reboot
+	$(PY) scripts/push_firmware.py --host $(BOARD_IP) $(FIRMWARE) $(STATES)
+
 .PHONY: rollback
-rollback: ## Restore $(BACKUP) -> :main.py and reset (undo a bad deploy)
-	$(MP) fs cp $(BACKUP) :main.py
+rollback: ## Restore $(BACKUP) -> :voice_server.py over USB and reset (undo a bad deploy)
+	$(MP) fs cp $(BACKUP) :voice_server.py
 	$(MP) reset
 	@echo "Rolled back to $(BACKUP) and reset."
+
+.PHONY: rollback-ota
+rollback-ota: ## Restore the board's own :voice_server.py.bak (the copy PUSH replaced) and reset
+	$(MP) fs cp :voice_server.py.bak :voice_server.py
+	$(MP) reset
+	@echo "Restored the board's previous voice_server.py and reset."
 
 .PHONY: reset
 reset: ## Soft-reset the board

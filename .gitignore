@@ -28,6 +28,11 @@ aria.db-shm
 
 # ─── Large binaries (re-downloadable / not source) ────────────────────────
 refs/firmware/*.bin
+# Waveshare's vendor drop for this board: the demo archive, the schematic, the ESP32-S3
+# datasheet and technical reference manual. 115 MB, one file of it 100 MB, and all of it a
+# download away from waveshare.com — reference material, not source. docs/ESP-IDF-ASSESSMENT.md
+# cites paths inside the demo archive; unpack it here to follow along.
+refs/offical/
 music/*.mp3
 music/*.mp4
 music/*.m4a

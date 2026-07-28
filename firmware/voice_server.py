@@ -18,11 +18,35 @@
 #   "BTNGET\n"           -> {btn:"k2"|"call"|"boot"|null} newest latched press, then clears it
 #                           (k2 = tap talk; call = K2 held ~0.7s = start/stop a call; boot = new convo)
 #   "STATE <name>\n"     -> ring state: idle/thinking/tool/connecting/ready/success/error/disconnecting/off
+#   "PIX <hex>\n"        -> paint the ring per-pixel, 6 hex chars (rrggbb) per LED -> "OK"
+#   "PIXOFF\n"           -> release the ring back to mood/state animations   -> "OK"
+#   "TIMER <secs>\n"     -> count a pending timer down on the idle ring       -> "OK"
+#                           (0 clears it; one LED per remaining minute, max 7)
+#   "EXIO [pin]\n"       -> read the TCA9555: all 16 pins, or one            -> JSON
+#   "EXIOSET <pin> <0|1>\n" -> drive an expander pin (switches it to output) -> "OK"
+#   "EXIOMODE <pin> <in|out>\n" -> set an expander pin's direction           -> "OK"
+#   "RTCSET <YYYY-MM-DD> <HH:MM:SS>\n" -> write the PCF85063 clock           -> "OK"
+#   "ALARM <HH:MM> [day]\n" -> arm an on-board alarm (fires with the Mac off)   -> "OK"
+#                           daily, or only on `day` of the month if given
+#   "ALARMOFF\n"         -> disarm it                                        -> "OK"
+#   "ALARMGET\n"         -> {armed,fired} and clears `fired`                 -> JSON
+#   "PUSH <name> <len> [sha256]\n" + bytes -> write a file (over-the-air deploy) -> JSON
+#   "REBOOT\n"           -> reply, then reset ~300ms later                   -> "OK"
 # MCLK (GPIO12) runs continuously; both codecs share one I2S bus (turn-based).
+#
+# The board also *pushes*: the instant a button latches it opens a connection to the server on
+# :8889 and says "ask me now", so a press isn't waiting on the next poll. See nudge_server().
+#
+# Every command above except PLAY/REC/PUSH is dispatched by handle_line(), which returns the
+# reply as a string and never touches the socket — so the BLE fallback channel (further down)
+# can serve the identical control surface when WiFi is gone.
+import esp32
 import gc
 import json
+import machine
 import math
 import network
+import os
 import socket
 import struct
 import time
@@ -44,6 +68,75 @@ TCA9555_ADDR, ES8311_ADDR, ES7210_ADDR, PCF85063_ADDR = 0x20, 0x18, 0x40, 0x51
 FS = 16000
 PORT = 8888
 PREBUFFER_BYTES = int(FS * 2 * 0.4)
+
+# ---- TCA9555 I/O expander (generic access) ----
+# Port 0 = pins 0-7, port 1 = pins 8-15. Three register pairs, indexed by port.
+TCA_IN = (0x00, 0x01)      # input  (reads the pin, whatever drives it)
+TCA_OUT = (0x02, 0x03)     # output latch
+TCA_CFG = (0x06, 0x07)     # direction: 1 = input, 0 = output
+# EXIO7 is the USB/UART mux and it must stay HIGH. Driving it low disables the native
+# USB-Serial/JTAG port, which is the ONLY way firmware gets onto this board (there is no
+# bootloader over WiFi), and per the schematic note it then also forces a manual entry into
+# download mode before every flash. A generic write command that could do that by typo is a
+# trap, so this one pin is refused. Everything else is allowed on purpose:
+#   EXIO8   = speaker amp enable — clearing it mutes the speaker until the next amp init
+#   EXIO9-11 = the K1/K2/K3 buttons — switching one to an output fights the switch's pull-up
+#   EXIO0-6 = LCD/touch reset, SD D3, RTC INT, camera power-down and mux
+#   EXIO12-15 = unused, broken out to the expansion header — the free ones
+EXIO_LOCKED = (7,)
+
+# ---- PCF85063 RTC registers ----
+RTC_CTRL_1, RTC_CTRL_2 = 0x00, 0x01
+RTC_SECOND = 0x04                  # 0x04-0x0A: sec, min, hour, day, weekday, month, year
+RTC_SECOND_ALARM = 0x0B            # 0x0B-0x0F: sec, min, hour, day, weekday
+CTRL_1_STOP = 0x20                 # 1 = clock stopped (set it while writing the time)
+CTRL_2_AIE, CTRL_2_AF = 0x80, 0x40  # alarm interrupt enable / alarm flag
+ALARM_OFF = 0x80                   # AEN_x: bit 7 set = ignore this field when matching
+
+# ---- over-the-air file push ----
+PUSH_MAX = 128 * 1024              # a .py file, not a filesystem image
+PUSH_CHUNK = 1024
+
+# ---- button nudge (press -> tell the server immediately) ----
+# The server polls BTNGET on a back-off, up to ~1.2s when idle, so a press could sit latched for
+# over a second before anything happened — the single biggest chunk of "why is it slow to react".
+# Now the board opens a connection the instant a button latches and says "ask me now".
+#
+# The nudge deliberately carries NO payload. The latch on this board stays the single source of
+# truth and BTNGET stays the only reader, so a nudge cannot double-fire a press, cannot get out of
+# order with the poll, and cannot desynchronise the call's swallow logic. Lose one and the normal
+# poll still finds the press a second later: strictly an improvement, no new failure mode.
+NUDGE_PORT = 8889
+NUDGE_TIMEOUT = 0.4               # a LAN connect; not worth blocking the 40ms loop for longer
+NUDGE_BACKOFF_MS = 10000          # after a failure, stop trying for a while (no server there)
+_peer = None                      # the server's IP, learned from whoever last talked to us
+_nudge_blocked_until = 0
+
+
+def nudge_server():
+    """Tell the server a press is waiting. Best-effort and quick; never raises."""
+    global _nudge_blocked_until
+    if _peer is None:
+        return False              # nobody has talked to us yet, so we don't know where to knock
+    if time.ticks_diff(_nudge_blocked_until, time.ticks_ms()) > 0:
+        return False              # a recent attempt failed; don't stall the loop again yet
+    s = None
+    try:
+        s = socket.socket()
+        s.settimeout(NUDGE_TIMEOUT)
+        s.connect((_peer, NUDGE_PORT))
+        s.send(b"btn\n")
+        return True
+    except Exception as e:
+        print("nudge failed:", e)
+        _nudge_blocked_until = time.ticks_add(time.ticks_ms(), NUDGE_BACKOFF_MS)
+        return False
+    finally:
+        if s is not None:
+            try:
+                s.close()
+            except Exception:
+                pass
 
 # ---- resilience config (mirrors config/device.yaml on the server side) ----
 WIFI_CONNECT_TIMEOUT_MS = 20000   # per WiFi connect attempt before retrying
@@ -113,6 +206,35 @@ def set_leds(r, g, b):
 mood = None
 bright = 1.0
 vol = 70
+
+# An explicit per-pixel frame (PIX): a list of up to NUM_LEDS (r,g,b) tuples, or None.
+# More specific than a mood colour, so it wins while the board is idle. It deliberately does
+# NOT fight the reactive gradients during PLAY/REC — those own the ring while audio flows, and
+# the server couldn't send a frame mid-stream anyway (one connection, half-duplex).
+pix = None
+
+# Deferred reset (REBOOT): the idle loop resets once this deadline passes, so the reply has
+# already gone out and the socket is closed. Works the same over BLE, which matters — a
+# reboot you can trigger when WiFi is wedged is the whole point of the fallback channel.
+_reboot_at = None
+
+# The on-board alarm: (hour, minute) while armed, and a latch the server can collect later.
+# The point of arming the RTC rather than keeping a timer here is that the alarm survives with
+# the Mac switched off, and would survive deep sleep.
+alarm_at = None
+_alarm_fired = False
+_alarm_check = 0                   # ticks_ms of the last AF poll (once a second is plenty)
+
+# Boot-time facts worth reporting: a watchdog reboot and a yanked cable are indistinguishable
+# in the logs today, which is exactly the question you ask when the board went quiet.
+_RESET_CAUSE = machine.reset_cause()
+_RESET_NAMES = {1: "power-on", 2: "hard", 3: "watchdog", 4: "deepsleep", 5: "soft"}
+try:
+    _DEV_ID = "".join("%02x" % b for b in machine.unique_id())
+except Exception:
+    _DEV_ID = None
+_joined = {}                       # which radio we actually associated with (see _strongest_bssid)
+_rejoins = 0                       # WiFi reconnects since boot
 
 
 def apply_mood():
@@ -343,10 +465,114 @@ def _revert(ms, to="idle"):
         ui_state = to
 
 
+def paint_frame(frame):
+    """Write an explicit list of (r, g, b), brightness-scaled like every other ring output.
+
+    Pixels the frame doesn't mention stay dark, so a 1-LED frame is a single lit dot rather
+    than a mystery — that's what makes a frame usable as a meter or a pointer.
+    """
+    for k in range(NUM_LEDS):
+        if k < len(frame):
+            r, g, b = frame[k]
+            np[k] = _px(int(r * bright), int(g * bright), int(b * bright))
+        else:
+            np[k] = _px(0, 0, 0)
+    np.write()
+
+
+def paint_pix():
+    paint_frame(pix)
+
+
+# ---- transient overlays -------------------------------------------------
+# A frame that shows for a moment and then gets out of the way, for feedback that answers a
+# physical action. It sits above everything else in render_state, including a held PIX frame or
+# mood colour, because it is always the most recent thing that happened.
+#
+# This is what the volume buttons were missing. K1/K3 have always adjusted volume on-board and
+# instantly, but the only feedback was a toast in a browser that may not even be open — from
+# the device's own point of view, pressing volume did nothing visible. The level now shows on
+# the ring itself, which is where you are already looking when you press it.
+_flash = None                      # (frame, expiry ticks) or None
+
+VOL_MS = 1500                      # how long the volume bar lingers
+ALARM_FLASH_MS = 2500              # red outlasts the three chime tones, so it's still visible
+# Level colours: it should read as "how loud", not just "how many dots".
+VOL_LOW = (0, 220, 60)             # green
+VOL_MID = (255, 170, 0)            # amber past ~55%
+VOL_HIGH = (255, 40, 0)            # red past ~85%
+
+
+def flash(frame, ms):
+    """Show `frame` for `ms`, then fall back to whatever the ring was doing."""
+    global _flash
+    _flash = (frame, time.ticks_add(time.ticks_ms(), ms))
+    paint_frame(frame)
+
+
+def _flash_frame():
+    """The live overlay, or None once it has expired."""
+    global _flash
+    if _flash is None:
+        return None
+    frame, until = _flash
+    if time.ticks_diff(time.ticks_ms(), until) >= 0:
+        _flash = None
+        return None
+    return frame
+
+
+def vol_frame(level):
+    """A 7-LED bar for 0-100, coloured by how loud it is.
+
+    Rounds up, so any non-zero volume lights at least one pixel: "quiet" and "muted" are
+    different things and the ring should say which.
+    """
+    col = VOL_HIGH if level > 85 else (VOL_MID if level > 55 else VOL_LOW)
+    lit = 0 if level <= 0 else max(1, (level * NUM_LEDS + 99) // 100)
+    return [col] * min(lit, NUM_LEDS)
+
+
+def show_volume():
+    flash(vol_frame(vol), VOL_MS)
+
+
+# A pending timer, counted down on the board from an absolute deadline. The server sends this
+# once when the soonest timer changes ("TIMER 300") rather than streaming frames — the board
+# already knows how to render and how to keep time, so one write covers the whole countdown and
+# it keeps ticking if the Mac goes away mid-timer.
+#
+# It renders ONLY where the calm idle rainbow would (see render_state), which is what keeps it
+# free of conflicts: a held mood colour, an explicit PIX frame, every named state animation and
+# the reactive speak/listen gradients all still win. A countdown is information, not a claim on
+# the ring.
+timer_until = None
+TIMER_WINDOW_MS = 7 * 60000        # one LED per remaining minute, so 7 LEDs = 7 minutes
+TIMER_SOON = (255, 150, 0)         # amber
+TIMER_NOW = (255, 40, 0)           # red in the final minute
+
+
+def timer_frame():
+    """The countdown arc, or None if there's nothing left to show."""
+    if timer_until is None:
+        return None
+    left = time.ticks_diff(timer_until, time.ticks_ms())
+    if left <= 0 or left > TIMER_WINDOW_MS:
+        return None                # elapsed, or still too far out to be worth the ring
+    # Round up, so "any time left" is at least one lit pixel and the last minute isn't dark.
+    lit = min(NUM_LEDS, left // 60000 + 1)
+    return [TIMER_NOW if left < 60000 else TIMER_SOON] * lit
+
+
 def render_state(phase):
     # Colours + auto-revert come from the generated contract (STATE_RGB / REVERT_MS).
     # If the contract file is missing, `col` is None and we fall through to the calm
     # idle rainbow — degraded but safe, never a crash.
+    overlay = _flash_frame()
+    if overlay is not None:
+        paint_frame(overlay); return         # the most recent physical action wins
+    if pix is not None:
+        paint_pix(); return                  # an explicit per-pixel frame is the most specific
     if mood is not None:
         apply_mood(); return                 # an explicit user colour wins (solid)
     s = ui_state
@@ -363,8 +589,12 @@ def render_state(phase):
         _swell(col or (34, 197, 94), phase, period=20); _revert(REVERT_MS.get(s, 6000))
     elif s == "off":
         set_leds(0, 0, 0)
-    else:                                     # idle / unknown -> calm rainbow
-        idle_anim((phase // 8) % NUM_LEDS)
+    else:                                     # idle / unknown
+        arc = timer_frame()                   # a running timer, if one is close enough
+        if arc is not None:
+            paint_frame(arc)
+        else:
+            idle_anim((phase // 8) % NUM_LEDS)      # otherwise the calm rainbow
 
 
 def do_play(conn):
@@ -484,13 +714,39 @@ def do_tone(freq, ms):
 
 
 def cmd_status():
+    """How the board is, in one line.
+
+    The first four fields are the original contract and nothing downstream may lose them. The
+    rest answer questions that used to need a USB cable and a guess:
+
+      reset    why the board last restarted. A watchdog reboot and someone unplugging it look
+               identical in the console log — this is the difference between "it wedged again"
+               and "the cat found the cable".
+      temp_c   chip temperature; the enclosure has no ventilation to speak of.
+      ap       the radio we actually associated with. The board picks the strongest BSSID at
+               join time (see _strongest_bssid) and then never roams, so "which one did it
+               pick, and how loud was it" explains a slow link that `rssi` alone doesn't.
+      rejoins  WiFi reconnects since boot: a link that flaps looks fine in any single poll.
+    """
     try:
         rssi = wlan.status("rssi")
     except Exception:
         rssi = None
+    try:
+        temp_c = esp32.mcu_temperature()
+    except Exception:
+        temp_c = None                      # not every build exposes it
     return json.dumps({"ip": wlan.ifconfig()[0], "rssi": rssi,
                        "freemem": gc.mem_free(),
-                       "uptime_ms": time.ticks_diff(time.ticks_ms(), BOOT_MS)})
+                       "uptime_ms": time.ticks_diff(time.ticks_ms(), BOOT_MS),
+                       "id": _DEV_ID,
+                       "reset": _RESET_NAMES.get(_RESET_CAUSE, _RESET_CAUSE),
+                       "temp_c": temp_c,
+                       "alloc": gc.mem_alloc(),
+                       "ap": _joined,
+                       "rejoins": _rejoins,
+                       "alarm": _alarm_str(),
+                       "alarm_fired": int(_alarm_fired)})
 
 
 def cmd_scan():
@@ -502,6 +758,224 @@ def cmd_rtc():
     bcd = lambda x: (x >> 4) * 10 + (x & 0x0F)
     return json.dumps({"time": "%02d:%02d:%02d" % (bcd(d[2] & 0x3F), bcd(d[1] & 0x7F), bcd(d[0] & 0x7F)),
                        "date": "20%02d-%02d-%02d" % (bcd(d[6]), bcd(d[5] & 0x1F), bcd(d[3] & 0x3F))})
+
+
+# ---- TCA9555 expander: generic pin access -------------------------------
+# The board's own wiring (amp enable, buttons) is handled by enable_amp/scan_buttons above.
+# These are for everything else the expander reaches, including the four pins on the expansion
+# header that nothing on the board uses.
+
+
+def _exio_split(pin):
+    """(port index, bit mask) for an expander pin, validating the number."""
+    pin = int(pin)
+    if not 0 <= pin <= 15:
+        raise ValueError("pin %d out of range 0-15" % pin)
+    if pin in EXIO_LOCKED:
+        raise ValueError("pin %d is locked (USB/UART mux — it must stay high)" % pin)
+    return pin >> 3, 1 << (pin & 7)
+
+
+def exio_read(pin=None):
+    """One pin's level, or all sixteen plus the raw port bytes."""
+    if pin is None:
+        p0 = i2c.readfrom_mem(TCA9555_ADDR, TCA_IN[0], 1)[0]
+        p1 = i2c.readfrom_mem(TCA9555_ADDR, TCA_IN[1], 1)[0]
+        both = p0 | (p1 << 8)
+        return json.dumps({"p0": p0, "p1": p1,
+                           "bits": [(both >> i) & 1 for i in range(16)]})
+    port, mask = _exio_split(pin)
+    v = i2c.readfrom_mem(TCA9555_ADDR, TCA_IN[port], 1)[0]
+    return json.dumps({"pin": int(pin), "value": int(bool(v & mask))})
+
+
+def exio_mode(pin, out):
+    """Set one pin's direction. The config register is 1 = input, 0 = output."""
+    port, mask = _exio_split(pin)
+    cfg = i2c.readfrom_mem(TCA9555_ADDR, TCA_CFG[port], 1)[0]
+    cfg = (cfg & ~mask) if out else (cfg | mask)
+    i2c.writeto_mem(TCA9555_ADDR, TCA_CFG[port], bytes([cfg & 0xFF]))
+
+
+def exio_write(pin, level):
+    """Drive a pin, switching it to output first so one command is enough to see a result."""
+    port, mask = _exio_split(pin)
+    out = i2c.readfrom_mem(TCA9555_ADDR, TCA_OUT[port], 1)[0]
+    out = (out | mask) if level else (out & ~mask)
+    i2c.writeto_mem(TCA9555_ADDR, TCA_OUT[port], bytes([out & 0xFF]))
+    exio_mode(pin, True)
+
+
+# ---- PCF85063: writing the clock, and an alarm that outlives the Mac ----
+
+
+def _bcd(n):
+    return ((n // 10) << 4) | (n % 10)
+
+
+def _weekday(y, m, d):
+    """Day of week, 0 = Sunday, which is what the PCF85063 register expects."""
+    t = (0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4)
+    if m < 3:
+        y -= 1
+    return (y + y // 4 - y // 100 + y // 400 + t[m - 1] + d) % 7
+
+
+def rtc_set(date_s, time_s):
+    """Write the RTC from "YYYY-MM-DD" + "HH:MM:SS".
+
+    The year register holds 0-99 and the epoch is a software convention: this keeps the 20xx
+    reading that cmd_rtc has always used, so a write and a read round-trip. The datasheet wants
+    the clock stopped while the time registers are written, otherwise a carry landing mid-write
+    can corrupt the value.
+    """
+    y, mo, d = [int(x) for x in date_s.split("-")]
+    hh, mi, ss = [int(x) for x in (time_s.split(":") + ["0", "0"])[:3]]
+    c1 = i2c.readfrom_mem(PCF85063_ADDR, RTC_CTRL_1, 1)[0]
+    i2c.writeto_mem(PCF85063_ADDR, RTC_CTRL_1, bytes([c1 | CTRL_1_STOP]))
+    i2c.writeto_mem(PCF85063_ADDR, RTC_SECOND,
+                    bytes([_bcd(ss), _bcd(mi), _bcd(hh), _bcd(d),
+                           _weekday(y, mo, d), _bcd(mo), _bcd(y % 100)]))
+    i2c.writeto_mem(PCF85063_ADDR, RTC_CTRL_1, bytes([c1 & ~CTRL_1_STOP & 0xFF]))
+
+
+def _alarm_str():
+    """The armed alarm as "HH:MM", or "HH:MM on DD" when it's pinned to a date."""
+    if alarm_at is None:
+        return None
+    hh, mi, day = alarm_at
+    return "%02d:%02d" % (hh, mi) if day is None else "%02d:%02d on %d" % (hh, mi, day)
+
+
+def alarm_set(hh, mi, day=None):
+    """Arm an alarm at hh:mi — on `day` of the month, or every day if day is None.
+
+    Bit 7 of each alarm register is AEN_x and means "ignore this field when matching", so
+    leaving it set on the second/day/weekday registers gives a daily hour+minute match. Passing
+    a day is what the server uses when it mirrors a one-off reminder: a daily alarm would ring
+    again 24 hours later if nobody was around to clear it, and matching the date can't.
+
+    The alarm lives in the RTC, not in this loop, which is the whole point — it still fires with
+    the Mac switched off, and the interrupt is wired to EXIO4 so it could wake the board from
+    deep sleep later.
+    """
+    global alarm_at, _alarm_fired
+    i2c.writeto_mem(PCF85063_ADDR, RTC_SECOND_ALARM,
+                    bytes([ALARM_OFF, _bcd(mi), _bcd(hh),
+                           ALARM_OFF if day is None else _bcd(int(day)), ALARM_OFF]))
+    c2 = i2c.readfrom_mem(PCF85063_ADDR, RTC_CTRL_2, 1)[0]
+    # AF is cleared by writing a 0 to it; AIE enables the interrupt.
+    i2c.writeto_mem(PCF85063_ADDR, RTC_CTRL_2,
+                    bytes([((c2 | CTRL_2_AIE) & ~CTRL_2_AF) & 0xFF]))
+    alarm_at = (hh, mi, day)
+    _alarm_fired = False
+
+
+def alarm_clear():
+    global alarm_at, _alarm_fired
+    i2c.writeto_mem(PCF85063_ADDR, RTC_SECOND_ALARM,
+                    bytes([ALARM_OFF] * 5))
+    c2 = i2c.readfrom_mem(PCF85063_ADDR, RTC_CTRL_2, 1)[0]
+    i2c.writeto_mem(PCF85063_ADDR, RTC_CTRL_2,
+                    bytes([(c2 & ~CTRL_2_AIE & ~CTRL_2_AF) & 0xFF]))
+    alarm_at = None
+    _alarm_fired = False
+
+
+def poll_alarm():
+    """Has the RTC's alarm flag come up? Chime locally and latch it for the server.
+
+    Polling the flag over I2C rather than the EXIO4 interrupt line keeps this to one register
+    read a second and works the same either way. The local chime is the part that matters: if
+    the Mac is off there is nobody to tell, so the board has to be the alarm itself.
+    """
+    global _alarm_fired, _alarm_check
+    if alarm_at is None:
+        return
+    now = time.ticks_ms()
+    if time.ticks_diff(now, _alarm_check) < 1000:
+        return
+    _alarm_check = now
+    try:
+        c2 = i2c.readfrom_mem(PCF85063_ADDR, RTC_CTRL_2, 1)[0]
+        if not (c2 & CTRL_2_AF):
+            return
+        i2c.writeto_mem(PCF85063_ADDR, RTC_CTRL_2, bytes([(c2 & ~CTRL_2_AF) & 0xFF]))
+    except Exception as e:
+        print("ALARM poll failed:", e)
+        return
+    _alarm_fired = True
+    print("ALARM fired at", _alarm_str())
+    # Ring it *and* show it. With the Mac off there is no toast, no caption and no spoken
+    # label — the chime and the ring are the entire notification, so the ring pulses red in
+    # step with the three tones rather than sitting on whatever it was showing before.
+    for i, (hz, ms) in enumerate(((988, 200), (1319, 200), (988, 260))):
+        flash([(255, 30, 0)] * NUM_LEDS if i % 2 == 0 else [(90, 10, 0)] * NUM_LEDS,
+              ALARM_FLASH_MS)
+        do_tone(hz, ms)
+    flash([(255, 30, 0)] * NUM_LEDS, ALARM_FLASH_MS)
+
+
+# ---- over-the-air file push ---------------------------------------------
+
+
+def do_push(conn, name, nbytes, want_sha=None):
+    """Receive `nbytes` raw bytes and land them as `name`, atomically-ish.
+
+    This is the missing half of a device with no bootloader over WiFi: until now every firmware
+    change needed the USB cable. The safety is all in the ordering — bytes go to a temp file,
+    the length (and hash, if given) is checked, and only then does the real file get replaced,
+    with the previous copy kept as `.bak`. A push that dies halfway leaves the running firmware
+    untouched.
+
+    It deliberately does NOT reboot. Push what you need, then send REBOOT once, so a two-file
+    deploy can't restart the board between the two halves.
+    """
+    if "/" in name or name.startswith("."):
+        raise ValueError("name must be a plain filename")
+    if name == "main.py":
+        # The supervisor is the thing that recovers a bad push. Replacing it over the air has no
+        # net: if the new one raises, nothing runs and nothing can put the old one back, so the
+        # board is USB-only again — exactly the situation PUSH exists to avoid. Deploy it with
+        # `make deploy` over the cable, where a human is watching.
+        raise ValueError("main.py is the boot supervisor: deploy it over USB, not PUSH")
+    if not 0 < nbytes <= PUSH_MAX:
+        raise ValueError("length %d out of range 1-%d" % (nbytes, PUSH_MAX))
+    tmp = name + ".new"
+    got = 0
+    sha = None
+    if want_sha:
+        import hashlib
+        sha = hashlib.sha256()
+    with open(tmp, "wb") as f:
+        while got < nbytes:
+            chunk = conn.recv(min(PUSH_CHUNK, nbytes - got))
+            if not chunk:
+                break
+            f.write(chunk)
+            if sha:
+                sha.update(chunk)
+            got += len(chunk)
+            _feed_wdt()
+    if got != nbytes:
+        os.remove(tmp)
+        raise ValueError("short push: %d of %d bytes" % (got, nbytes))
+    if sha:
+        have = "".join("%02x" % b for b in sha.digest())
+        if have != want_sha.lower():
+            os.remove(tmp)
+            raise ValueError("hash mismatch: %s" % have)
+    try:
+        os.remove(name + ".bak")
+    except OSError:
+        pass
+    try:
+        os.rename(name, name + ".bak")
+    except OSError:
+        pass                        # no previous copy: a brand new file
+    os.rename(tmp, name)
+    print("PUSH %s %d bytes" % (name, got))
+    return json.dumps({"ok": 1, "name": name, "len": got})
 
 
 def cmd_btn():
@@ -524,6 +998,7 @@ _k2_fired = False      # this K2 press already latched "call" (so release won't 
 
 def scan_buttons():
     global _btn_latched, ui_state, state_since, _k2_down, _k2_fired
+    was_latched = _btn_latched         # so a NEW latch nudges and an uncollected one doesn't
     p1 = i2c.readfrom_mem(TCA9555_ADDR, 0x01, 1)[0]
     cur = {"k1": int(not (p1 & 0x02)), "k2": int(not (p1 & 0x04)),
            "k3": int(not (p1 & 0x08)), "boot": int(not boot_btn.value())}
@@ -531,8 +1006,10 @@ def scan_buttons():
         if cur[k] and not _btn_prev[k]:            # rising edge
             if k == "k1":
                 set_vol(vol - 10); _btn_latched = "k1"    # applied on-board; latched so the dashboard reflects it
+                show_volume()                             # and shown on the ring, right here
             elif k == "k3":
                 set_vol(vol + 10); _btn_latched = "k3"
+                show_volume()
             else:                                  # boot -> latch (server = new conversation)
                 _btn_latched = "boot"
         _btn_prev[k] = cur[k]
@@ -552,16 +1029,245 @@ def scan_buttons():
             _btn_latched = "k2"
         _k2_down = None
     _btn_prev["k2"] = cur["k2"]
+    if _btn_latched is not None and _btn_latched != was_latched:
+        nudge_server()             # a press just landed: don't wait to be asked
 
 
 def readline(conn):
+    # One byte at a time on purpose: PUSH sends its payload straight after the newline, so this
+    # must not read a single byte past it. The cap is a sanity bound, not a protocol limit — it
+    # allows the longest real command (PUSH with a 64-char sha256).
     b = b""
-    while b"\n" not in b and len(b) < 64:
+    while b"\n" not in b and len(b) < 160:
         c = conn.recv(1)
         if not c:
             break
         b += c
     return b.decode().strip()
+
+
+def parse_pix(hexs):
+    """"rrggbb" per LED -> a list of (r, g, b).
+
+    Hex rather than decimal triples because the whole ring has to fit in one short line: 7
+    pixels is 42 characters this way and 60-odd as numbers, and short replies/commands are
+    what this link handles reliably.
+    """
+    if not hexs or len(hexs) % 6:
+        raise ValueError("PIX needs 6 hex chars (rrggbb) per LED")
+    n = len(hexs) // 6
+    if n > NUM_LEDS:
+        raise ValueError("PIX takes at most %d pixels" % NUM_LEDS)
+    return [(int(hexs[i * 6:i * 6 + 2], 16),
+             int(hexs[i * 6 + 2:i * 6 + 4], 16),
+             int(hexs[i * 6 + 4:i * 6 + 6], 16)) for i in range(n)]
+
+
+def handle_line(p, op):
+    """Dispatch one control command and return its reply as a string.
+
+    Everything that isn't an audio stream or a file upload goes through here, and nothing here
+    touches the socket — which is what lets the BLE fallback serve the same commands verbatim
+    when WiFi is gone. Exceptions propagate to the caller, which turns them into "ERR ...".
+    """
+    global mood, bright, pix, ui_state, state_since, _btn_latched, _reboot_at
+    global _alarm_fired, timer_until
+
+    if op == "LED":
+        if len(p) >= 4:
+            set_leds(int(p[1]), int(p[2]), int(p[3]))
+        else:
+            set_leds(0, 0, 0)
+        return "OK"
+    if op == "MOOD":
+        mood = (int(p[1]), int(p[2]), int(p[3])) if len(p) >= 4 else None
+        apply_mood()
+        return "OK"
+    if op == "MOODOFF":
+        mood = None
+        return "OK"
+    if op == "BRIGHT":
+        bright = max(0, min(100, int(p[1]))) / 100.0
+        apply_mood()
+        return "OK"
+    if op == "PIX":
+        pix = parse_pix(p[1] if len(p) > 1 else "")
+        paint_pix()
+        return "OK"
+    if op == "PIXOFF":
+        pix = None
+        return "OK"
+    if op == "TIMER":
+        secs = int(p[1]) if len(p) > 1 else 0
+        timer_until = time.ticks_add(time.ticks_ms(), secs * 1000) if secs > 0 else None
+        return "OK"
+    if op == "TONE":
+        do_tone(int(p[1]), int(p[2]))
+        return "OK"
+    if op == "VOL":
+        set_vol(int(p[1]))
+        return "OK"
+    if op == "GAIN":
+        es7210_set_gain(int(p[1]))
+        return "OK"
+    if op == "STATUS":
+        return cmd_status()
+    if op == "SCAN":
+        return cmd_scan()
+    if op == "RTC":
+        return cmd_rtc()
+    if op == "RTCSET":
+        rtc_set(p[1], p[2])
+        return "OK"
+    if op == "ALARM":
+        hh, mi = [int(x) for x in p[1].split(":")]
+        alarm_set(hh, mi, int(p[2]) if len(p) > 2 else None)
+        return "OK"
+    if op == "ALARMOFF":
+        alarm_clear()
+        return "OK"
+    if op == "ALARMGET":
+        fired = _alarm_fired
+        _alarm_fired = False
+        return json.dumps({"armed": _alarm_str(), "fired": int(fired)})
+    if op == "EXIO":
+        return exio_read(p[1] if len(p) > 1 else None)
+    if op == "EXIOSET":
+        exio_write(p[1], int(p[2]))
+        return "OK"
+    if op == "EXIOMODE":
+        exio_mode(p[1], p[2].lower().startswith("out"))
+        return "OK"
+    if op == "BTN":
+        return cmd_btn()
+    if op == "BTNGET":
+        b = _btn_latched
+        _btn_latched = None
+        return json.dumps({"btn": b, "vol": vol})
+    if op == "STATE":
+        s = p[1].lower() if len(p) > 1 else "idle"
+        # Only accept states the contract knows (BOARD_STATES). An unknown name is
+        # ignored (keep current) instead of blanking the ring to rainbow. If the
+        # generated contract is absent, accept anything (old behaviour).
+        if (not BOARD_STATES) or (s in BOARD_STATES):
+            ui_state = s
+            state_since = time.ticks_ms()
+        return "OK"
+    if op == "REBOOT":
+        # Deferred so this reply actually leaves the board first. The idle loop does the reset.
+        _reboot_at = time.ticks_add(time.ticks_ms(), 300)
+        return "OK"
+    return "ERR unknown"
+
+
+# ---- BLE fallback control channel ---------------------------------------
+# When WiFi is gone the board is currently unreachable full stop: no dashboard, no commands,
+# nothing but the three buttons. That is also exactly when you most want to ask it what
+# happened or tell it to reboot. So: a Nordic-UART-style GATT service carrying the same line
+# protocol handle_line() serves over TCP.
+#
+# It is started ONLY after WiFi has been down for a while, and stopped the moment WiFi is back.
+# That is deliberate. This firmware turns WiFi power-save off to get the round trip from 110 ms
+# to a few ms, and BLE shares the one 2.4 GHz radio — running both permanently would spend that
+# hard-won latency on a channel nobody uses while WiFi is healthy. Degraded path only.
+#
+# The IRQ handler does nothing but buffer: dispatching there would run I2C and blocking I2S
+# writes inside the BLE stack's callback. The idle loop drains the buffer instead, which it
+# already visits every ~40 ms.
+BLE_AFTER_MS = 30000               # WiFi down this long -> bring BLE up
+BLE_NAME = "aria-board"
+BLE_MTU = 20                       # default ATT MTU (23) minus the 3-byte notify header
+
+_ble = None
+_ble_conn = None
+_ble_tx = None
+_ble_rx_buf = ""
+_ble_inbox = []
+
+
+def _ble_irq(event, data):
+    global _ble_conn, _ble_rx_buf
+    if event == 1:                                     # _IRQ_CENTRAL_CONNECT
+        _ble_conn = data[0]
+        print("BLE connected")
+    elif event == 2:                                   # _IRQ_CENTRAL_DISCONNECT
+        _ble_conn = None
+        _ble_rx_buf = ""
+        print("BLE disconnected")
+        try:
+            _ble_advertise()                           # be findable again
+        except Exception as e:
+            print("BLE re-advertise failed:", e)
+    elif event == 3:                                   # _IRQ_GATTS_WRITE
+        try:
+            _ble_rx_buf += _ble.gatts_read(data[1]).decode()
+        except Exception:
+            return
+        while "\n" in _ble_rx_buf:
+            line, _ble_rx_buf = _ble_rx_buf.split("\n", 1)
+            _ble_inbox.append(line.strip())
+
+
+def _ble_advertise():
+    payload = bytearray(b"\x02\x01\x06")               # flags: LE general discoverable
+    name = BLE_NAME.encode()
+    payload += bytes((len(name) + 1, 0x09)) + name     # complete local name
+    _ble.gap_advertise(500000, adv_data=payload)
+
+
+def ble_start():
+    """Bring the fallback channel up. Never fatal: WiFi retrying matters more than this."""
+    global _ble, _ble_tx
+    if _ble is not None:
+        return
+    import bluetooth
+    _ble = bluetooth.BLE()
+    _ble.active(True)
+    _ble.irq(_ble_irq)
+    uart = (bluetooth.UUID("6E400001-B5A3-F393-E0A9-E50E24DCCA9E"),
+            ((bluetooth.UUID("6E400002-B5A3-F393-E0A9-E50E24DCCA9E"), bluetooth.FLAG_WRITE),
+             (bluetooth.UUID("6E400003-B5A3-F393-E0A9-E50E24DCCA9E"), bluetooth.FLAG_NOTIFY)))
+    _, _ble_tx = _ble.gatts_register_services((uart,))[0]
+    _ble_advertise()
+    print("BLE up as '%s' (WiFi fallback)" % BLE_NAME)
+
+
+def ble_stop():
+    """Give the radio back to WiFi."""
+    global _ble, _ble_conn, _ble_tx, _ble_rx_buf
+    if _ble is None:
+        return
+    try:
+        _ble.active(False)
+    except Exception as e:
+        print("BLE down failed:", e)
+    _ble = _ble_conn = _ble_tx = None
+    _ble_rx_buf = ""
+    del _ble_inbox[:]
+    print("BLE down (WiFi is back)")
+
+
+def ble_pump():
+    """Run any commands that arrived over BLE, from the safety of the main loop."""
+    if not _ble_inbox:
+        return
+    line = _ble_inbox.pop(0)
+    p = line.split()
+    op = p[0].upper() if p else ""
+    print("BLE CMD", repr(line))
+    try:
+        out = handle_line(p, op)
+    except Exception as e:
+        out = "ERR %s" % e
+    if _ble_conn is None or _ble_tx is None:
+        return
+    data = (out + "\n").encode()
+    for i in range(0, len(data), BLE_MTU):
+        try:
+            _ble.gatts_notify(_ble_conn, _ble_tx, data[i:i + BLE_MTU])
+        except Exception as e:
+            print("BLE notify failed:", e)
+            return
 
 
 # ---- WiFi (reconnect-forever; a post-boot drop must never wedge the board) ----
@@ -598,17 +1304,22 @@ def _strongest_bssid(ssid):
 
     Scanning costs ~2 s at boot (and on a rejoin), which buys a 26 dB better link.
     """
+    global _joined
     try:
         best = None
         for net in wlan.scan():
             if net[0] == ssid.encode() and (best is None or net[3] > best[3]):
                 best = net
         if best:
-            print("WIFI best radio %s at %d dBm ch%d" % (
-                ":".join("%02x" % b for b in best[1]), best[3], best[2]))
+            mac = ":".join("%02x" % b for b in best[1])
+            print("WIFI best radio %s at %d dBm ch%d" % (mac, best[3], best[2]))
+            # Remembered for STATUS: the driver won't tell us which radio we ended up on, and
+            # "which one did it pick" is the question a slow link raises on a mesh.
+            _joined = {"bssid": mac, "ch": best[2], "dbm": best[3]}
             return best[1]
     except Exception as e:
         print("WIFI scan failed, letting the driver choose:", e)
+    _joined = {}
     return None
 
 
@@ -619,6 +1330,7 @@ def wifi_connect():
     if wlan.isconnected():                 # already up (a soft reset keeps the association)
         _no_power_save()
     backoff = WIFI_BACKOFF_START_MS
+    down_since = time.ticks_ms()
     while not wlan.isconnected():
         print("Connecting to WiFi:", SSID)
         bssid = _strongest_bssid(SSID)
@@ -638,12 +1350,24 @@ def wifi_connect():
             time.sleep_ms(250); t += 250; _feed_wdt()
         if wlan.isconnected():
             _no_power_save()               # must be re-applied after every (re)join
+            ble_stop()                     # WiFi wins the radio back
             break
         set_leds(30, 0, 0)                     # dim red while retrying
         print("WIFI retry in %dms" % backoff)
+        if time.ticks_diff(time.ticks_ms(), down_since) > BLE_AFTER_MS:
+            try:
+                ble_start()                # long enough to call it an outage
+            except Exception as e:
+                print("BLE start failed:", e)
         b = 0
         while b < backoff:
             time.sleep_ms(250); b += 250; _feed_wdt()
+            ble_pump()                     # serve the fallback channel while WiFi retries —
+            #                                otherwise it would only answer once WiFi returned,
+            #                                which is precisely when it isn't needed
+            if _reboot_at is not None and time.ticks_diff(time.ticks_ms(), _reboot_at) >= 0:
+                print("REBOOT requested (BLE)")   # the main loop can't reach us in here
+                machine.reset()
         backoff = min(backoff * 2, WIFI_BACKOFF_MAX_MS)
     return wlan.ifconfig()[0]
 
@@ -668,9 +1392,20 @@ srv.listen(2)
 srv.settimeout(0.04)   # wake often so the idle rainbow can animate between connections
 print("LISTENING on %s:%d" % (ip, PORT))
 
+# Tell the boot supervisor (main.py) that this build works. Getting as far as a listening
+# socket is the only honest definition of healthy, and clearing the counter here is what stops
+# a future crash from being blamed on the current firmware and rolled back.
+try:
+    os.remove("boot_fail")
+except OSError:
+    pass
+
 idle_phase = 0
 last_beat = time.ticks_ms()
 while True:
+    if _reboot_at is not None and time.ticks_diff(time.ticks_ms(), _reboot_at) >= 0:
+        print("REBOOT requested")
+        machine.reset()
     if time.ticks_diff(time.ticks_ms(), last_beat) > HEARTBEAT_MS:
         last_beat = time.ticks_ms()
         try:
@@ -684,12 +1419,15 @@ while True:
         scan_buttons()
         idle_phase += 1
         render_state(idle_phase)
+        poll_alarm()                # self-throttled to one register read a second
         _feed_wdt()
         if not wlan.isconnected():  # WiFi dropped post-boot -> rejoin instead of wedging
             print("WIFI dropped, reconnecting")
+            _rejoins += 1
             wifi_connect()
         continue
     _feed_wdt()
+    _peer = addr[0]                 # remember who talks to us, so presses can be pushed back
     conn.settimeout(8)              # bounded: a dead/slow client can't wedge the board
     # NO setsockopt(TCP_NODELAY) here. It was tried and it BROKE the protocol: this build
     # accepts the call but small replies then never leave the board — BTNGET (~30 B), RTC
@@ -702,57 +1440,19 @@ while True:
         p = cmd.split()
         op = p[0].upper() if p else ""
         print("CMD", repr(cmd))
+        # The three that own the socket themselves — a PCM stream each way, and a file upload.
+        # Everything else is one line in, one line out, so it lives in handle_line() and the
+        # BLE fallback gets it for free.
         if op == "REC":
             do_record(conn, int(p[1]) if len(p) > 1 else 4,
                       beep=(len(p) < 3 or p[2] != "0"))   # "REC <secs> 0" = no 'go' beep (call mode)
         elif op == "PLAY":
             do_play(conn)
-        elif op == "LED":
-            if len(p) >= 4:
-                set_leds(int(p[1]), int(p[2]), int(p[3]))
-            else:
-                set_leds(0, 0, 0)
-            reply(conn, "OK")
-        elif op == "MOOD":
-            if len(p) >= 4:
-                mood = (int(p[1]), int(p[2]), int(p[3])); apply_mood()
-            else:
-                mood = None
-            reply(conn, "OK")
-        elif op == "MOODOFF":
-            mood = None; reply(conn, "OK")
-        elif op == "BRIGHT":
-            bright = max(0, min(100, int(p[1]))) / 100.0
-            apply_mood(); reply(conn, "OK")
-        elif op == "TONE":
-            do_tone(int(p[1]), int(p[2])); reply(conn, "OK")
-        elif op == "VOL":
-            set_vol(int(p[1])); reply(conn, "OK")
-        elif op == "GAIN":
-            es7210_set_gain(int(p[1])); reply(conn, "OK")
-        elif op == "STATUS":
-            reply(conn, cmd_status())
-        elif op == "SCAN":
-            reply(conn, cmd_scan())
-        elif op == "RTC":
-            reply(conn, cmd_rtc())
-        elif op == "BTN":
-            reply(conn, cmd_btn())
-        elif op == "BTNGET":
-            b = _btn_latched
-            _btn_latched = None
-            reply(conn, json.dumps({"btn": b, "vol": vol}))
-        elif op == "STATE":
-            s = p[1].lower() if len(p) > 1 else "idle"
-            # Only accept states the contract knows (BOARD_STATES). An unknown name is
-            # ignored (keep current) instead of blanking the ring to rainbow. If the
-            # generated contract is absent, accept anything (old behaviour).
-            if (not BOARD_STATES) or (s in BOARD_STATES):
-                ui_state = s
-                state_since = time.ticks_ms()
-            reply(conn, "OK")
+        elif op == "PUSH":
+            reply(conn, do_push(conn, p[1], int(p[2]),
+                                p[3] if len(p) > 3 else None))
         else:
-            reply(conn, "ERR unknown")
+            reply(conn, handle_line(p, op))
     except Exception as e:
         print("ERR", e)
         try:
