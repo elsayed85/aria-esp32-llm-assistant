@@ -10,6 +10,7 @@ Read it top to bottom and you have the dependency order:
   bus, states                 what the browser is told, and the one UI state contract
   floor, listen_gate          who owns the half-duplex device, and the two stop signals
   board, recorder, presence   the device: one TCP connection, the mic, and its reachability
+  clock                       the board's RTC + alarm, so a reminder outlives this process
   stt, speech, library        audio in, audio out, and what's on disk
   player                      music, which owns the device while it plays
   db, memory                  the one SQLite state file, and durable facts about the user
@@ -36,7 +37,8 @@ from server.brain.call import CallSession
 from server.brain.turn import TurnRunner
 from server.bus import EventBus
 from server.buttons import ButtonWatcher
-from server.device import BoardClient, BoardRecorder, DevicePresence
+from server.device import (BoardClient, BoardClock, BoardRecorder, DevicePresence,
+                           NudgeListener)
 from server.memory import MemoryStore, openai_embedder
 from server.music.library import MusicLibrary
 from server.music.player import MusicPlayer
@@ -75,7 +77,7 @@ class Aria:
     """One assistant: its services, its wiring, and its two background loops."""
 
     def __init__(self, cfg, oai=None, claude=None, tts=gemini_tts, ears=gemini_ears,
-                 db_path=STATE_DB):
+                 db_path=STATE_DB, nudge_port=None):
         self.cfg = cfg
         srv, home, models, timing, voice = (cfg.server, cfg.server.home, cfg.server.models,
                                             cfg.server.timing, cfg.server.voice)
@@ -98,6 +100,9 @@ class Aria:
         self.board = BoardClient(cfg.device.board_ip, cfg.device.board_port, cfg.device.fs)
         self.recorder = BoardRecorder(self.board)
         self.presence = DevicePresence(self.board)
+        # The board's own RTC + alarm. Set at startup, and given the next pending alert so the
+        # device can ring on its own if this process isn't around when it comes due.
+        self.clock = BoardClock(self.board)
 
         # Optional deps degrade inside these: `library.can_download` reflects yt-dlp,
         # `library.tags.available` reflects mutagen.
@@ -137,7 +142,7 @@ class Aria:
         self.scheduler = AlertScheduler(self.bus, self.states, self.board, self.floor,
                                         speak=self.turns.speak, db=self.db,
                                         pings=timing.alert_pings, gap=timing.alert_gap,
-                                        tz=home.tz)
+                                        tz=home.tz, clock=self.clock)
 
         self.tools.add(*self._tools(tts, timing, home))
 
@@ -145,9 +150,16 @@ class Aria:
         # own cadence; start() launches them.
         self.poller = StatusPoller(self.board, self.bus, self.states, self.presence,
                                    self.floor, self.call, period=timing.status_poll,
-                                   rtc_every=timing.rtc_every)
+                                   rtc_every=timing.rtc_every, clock=self.clock,
+                                   scheduler=self.scheduler)
         self.buttons = ButtonWatcher(self.board, self.bus, self.states, self.floor,
                                      self.call, self.scheduler, self.turns, self.brain)
+        # The board's fast path in: it connects to us the instant a button latches, so the
+        # watcher above doesn't sit out its back-off before noticing. Optional by construction —
+        # if the port won't bind, presses simply arrive on the poll cadence as before.
+        self.nudges = NudgeListener(
+            self.buttons.nudge,
+            cfg.device.nudge_port if nudge_port is None else nudge_port)
         self.tasks = []
 
     def _tools(self, tts, timing, home):
@@ -183,6 +195,7 @@ class Aria:
         self.scheduler.load()                   # re-arm alerts that outlived a restart
         self.tasks = [asyncio.create_task(self.poller.run()),
                       asyncio.create_task(self.buttons.run())]
+        await self.nudges.start()               # best-effort; logs and carries on if it can't
 
     async def stop(self):
         """Stop the background loops and the state machine's board-forward worker.
@@ -194,6 +207,7 @@ class Aria:
         for task in self.tasks:
             task.cancel()
         self.tasks = []
+        await self.nudges.stop()                # release the port for the next instance
         await self.states.aclose()
 
 

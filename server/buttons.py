@@ -3,8 +3,13 @@
 This is what makes the device usable with no laptop open at all: press K2 and talk. The
 firmware **latches** a press locally and the server collects it with BTNGET, so a press is
 never missed between polls — it just waits for the next one. That's why the cadence can back
-off to ~0.8s when nothing is happening, which matters on a weak-WiFi board where every idle
+off to ~1.2s when nothing is happening, which matters on a weak-WiFi board where every idle
 TCP round-trip competes with real audio.
+
+That back-off used to be the floor on how fast a press could be *noticed*. It isn't any more: the
+board now opens a connection the moment a button latches (server/device/events.py) and this loop
+wakes straight up. The latch and BTNGET are unchanged and remain the source of truth — the nudge
+only shortens the wait, so losing one costs a second rather than a press.
 
 The mapping, all of it:
 
@@ -57,19 +62,46 @@ class ButtonWatcher:
         # how a second press can interrupt). Injected so tests can run it inline.
         self._spawn = spawn or asyncio.create_task
         self._fast_until = 0.0
+        # Set by the board's nudge (server/device/events.py) to cut the current sleep short.
+        # Created inside run(), not here: on Python 3.9 an asyncio.Event binds to the loop that
+        # exists when it's constructed, and Aria is built before the loop is running.
+        self._nudged = None
 
     # ---------- the loop ----------
     async def run(self):
         """Poll forever. Survives its own failures: a dead watcher means the device's
         buttons stop working with nothing on screen to say why."""
+        self._nudged = asyncio.Event()
         await asyncio.sleep(self.START_DELAY)
         await self.drain()
         while True:
-            await asyncio.sleep(self.delay())
+            await self.wait()
             try:
                 await self.tick()
             except Exception as e:
                 await self.bus.emit("error", msg="buttons: %s" % e)
+
+    async def wait(self):
+        """Sleep until the next poll is due — or until the board says a press is waiting.
+
+        The cadence below is a back-off for a weak-WiFi board, and it was also the floor on how
+        fast a press could be noticed (up to IDLE_POLL, ~1.2 s). The nudge removes that without
+        removing the back-off: the loop still can't poll faster than the board can cope with, it
+        just doesn't sit out a whole sleep when there is definitely something to collect.
+        """
+        if self._nudged is None:
+            await asyncio.sleep(self.delay())
+            return
+        try:
+            await asyncio.wait_for(self._nudged.wait(), timeout=self.delay())
+        except asyncio.TimeoutError:
+            pass
+        self._nudged.clear()
+
+    def nudge(self):
+        """The board reported a press. Call from the event loop."""
+        if self._nudged is not None:
+            self._nudged.set()
 
     def delay(self):
         return self.FAST_POLL if time.time() < self._fast_until else self.IDLE_POLL

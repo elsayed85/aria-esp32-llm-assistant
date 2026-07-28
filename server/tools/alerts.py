@@ -12,6 +12,7 @@ itself uses when it fires.
 import time
 
 from server.alerts import clock_delay, spoken_duration
+from server.device.clock import MIN_LEAD
 
 from .base import Tool, clamp_int, tool_schema
 
@@ -28,6 +29,10 @@ class SchedulerTool(Tool):
     """Base for the tools that own an alert. ``tz`` is the home timezone, which is what
     turns "7:30" into a delay from now."""
 
+    #: Said only when the board's own alarm is genuinely covering this one, so it stays a fact
+    #: rather than a flourish. See :meth:`covered_by_device`.
+    ON_DEVICE = " It'll ring on the device even if this computer sleeps."
+
     def __init__(self, scheduler, tz):
         self.scheduler = scheduler
         self.tz = tz
@@ -35,6 +40,19 @@ class SchedulerTool(Tool):
     def arm(self, delay, label):
         """Register one alert; None when the scheduler couldn't take it."""
         return self.scheduler.schedule(delay, label)
+
+    def covered_by_device(self, delay):
+        """Will the board's RTC alarm back this alert up?
+
+        Worth telling the user, because it changes what they can do with the machine — but only
+        when it's true. The scheduler mirrors the *soonest* pending alert into a clock that
+        matches to the minute, so a later alert or a short timer isn't covered, and neither is
+        anything when there's no board configured.
+        """
+        if getattr(self.scheduler, "clock", None) is None or delay < MIN_LEAD:
+            return False
+        soonest = self.scheduler.sorted_pending()
+        return bool(soonest and abs(soonest[0]["fire_at"] - (time.time() + delay)) < 1)
 
 
 class SetTimerTool(SchedulerTool):
@@ -76,7 +94,9 @@ class SetAlarmTool(SchedulerTool):
         msg = "%s." % label if label else "Your alarm is going off."
         if not self.arm(delay, msg):
             return CANT_SCHEDULE
-        return "Alarm set for %s, %s from now." % (at, spoken_duration(delay))
+        return ("Alarm set for %s, %s from now.%s"
+                % (at, spoken_duration(delay),
+                   self.ON_DEVICE if self.covered_by_device(delay) else ""))
 
 
 class SetReminderTool(SchedulerTool):
@@ -98,7 +118,8 @@ class SetReminderTool(SchedulerTool):
             return "When should I remind you — in how many minutes, or at what time?"
         if not self.arm(delay, "Reminder: %s" % text):
             return CANT_SCHEDULE
-        return "Okay, I'll remind you %s: %s" % (when, text)
+        return ("Okay, I'll remind you %s: %s%s"
+                % (when, text, self.ON_DEVICE if self.covered_by_device(delay) else ""))
 
     def _when(self, inp):
         """A clock time wins over a duration, and each is echoed back the way it was

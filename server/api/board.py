@@ -12,7 +12,7 @@ from fastapi.responses import JSONResponse
 
 from server.device.client import BoardBusy
 
-READS = {"status": "STATUS", "scan": "SCAN", "rtc": "RTC"}
+READS = {"status": "STATUS", "scan": "SCAN", "rtc": "RTC", "exio": "EXIO", "btn": "BTN"}
 BUSY_READ = "device is busy — telemetry paused"
 BUSY_WRITE = "device is busy — controls paused (K1/K3 adjust volume on the device)"
 
@@ -92,5 +92,58 @@ def router(aria):
     @api.post("/api/gain")
     async def api_gain(g: int = Body(12, embed=True)):
         return await write("GAIN", "GAIN %d" % g, str(g))
+
+    # ---- the rest of the hardware ----
+    # Everything below reaches a part of the board the dashboard previously had no way to
+    # touch: the I/O expander, the ring as seven individual LEDs rather than one colour, the
+    # RTC's alarm, and a remote reset.
+
+    @api.post("/api/pix")
+    async def api_pix(pixels: list = Body(..., embed=True)):
+        """Paint the ring per-pixel: a list of up to 7 ``[r, g, b]``, or [] to release it.
+
+        Sent as one hex string because the whole frame has to fit in a single short line —
+        the board reads commands a byte at a time and this link drops long ones.
+        """
+        if not pixels:
+            return await write("PIXOFF", "PIXOFF", "released")
+        if len(pixels) > 7:
+            return JSONResponse({"ok": False, "error": "at most 7 pixels"}, status_code=400)
+        try:
+            frame = "".join("%02x%02x%02x" % tuple(max(0, min(255, int(c))) for c in px)
+                            for px in pixels)
+        except (TypeError, ValueError):
+            return JSONResponse({"ok": False, "error": "each pixel must be [r, g, b]"},
+                                status_code=400)
+        return await write("PIX", "PIX %s" % frame, frame)
+
+    @api.post("/api/exio")
+    async def api_exio(pin: int = Body(...), level: int = Body(...)):
+        """Drive one expander pin. Pin 7 is refused by the firmware, not here — see the
+        EXIO_LOCKED note in the firmware: it is the USB mux and the only deploy path."""
+        return await write("EXIOSET", "EXIOSET %d %d" % (pin, 1 if level else 0),
+                           "%d=%d" % (pin, 1 if level else 0))
+
+    @api.post("/api/alarm")
+    async def api_alarm(at: str = Body(None, embed=True)):
+        """Arm the board's own alarm at "HH:MM", or clear it when ``at`` is empty.
+
+        This is the manual override; the poller normally keeps this pointed at the next
+        pending alert on its own.
+        """
+        if not at:
+            return await write("ALARMOFF", "ALARMOFF", "cleared")
+        try:
+            hh, mm = (int(x) for x in at.split(":"))
+            if not (0 <= hh <= 23 and 0 <= mm <= 59):
+                raise ValueError
+        except ValueError:
+            return JSONResponse({"ok": False, "error": 'expected "HH:MM"'}, status_code=400)
+        return await write("ALARM", "ALARM %02d:%02d" % (hh, mm), "%02d:%02d" % (hh, mm))
+
+    @api.post("/api/reboot")
+    async def api_reboot():
+        """Reset the board. It answers first and resets ~300 ms later, so this returns ok."""
+        return await write("REBOOT", "REBOOT", "rebooting")
 
     return api

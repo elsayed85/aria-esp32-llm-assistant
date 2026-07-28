@@ -6,6 +6,11 @@
 board_ip: "192.168.178.117"   # board's WiFi IP (set a static DHCP lease to keep it)
 board_port: 8888
 
+# Where the SERVER listens for the board's "a button was pressed" nudges, so a press doesn't wait
+# for the next poll. The board learns our IP from whoever talks to it, so only the port is shared.
+# Must match NUDGE_PORT in firmware/voice_server.py.
+nudge_port: 8889
+
 # Shared audio/interaction contract (server and firmware must match):
 fs: 16000            # sample rate (Hz); 16-bit mono PCM everywhere
 hold_ms: 700         # K2 tap-vs-hold threshold on the device

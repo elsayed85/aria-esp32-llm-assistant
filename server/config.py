@@ -102,6 +102,7 @@ class Wifi(BaseModel):
 class Device(BaseModel):
     board_ip: str
     board_port: int
+    nudge_port: int = 8889   # where WE listen for the board's "a button was pressed" nudges
     fs: int               # sample rate; 16-bit mono PCM everywhere
     hold_ms: int          # K2 tap-vs-hold threshold on the device
     wifi: Wifi

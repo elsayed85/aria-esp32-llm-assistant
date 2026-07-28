@@ -25,6 +25,7 @@ def build(**kwargs):
     kwargs.setdefault("ears", None)
     tmp = Path(tempfile.mkdtemp())
     kwargs.setdefault("db_path", tmp / "aria.db")            # never the live state database
+    kwargs.setdefault("nudge_port", 0)       # ephemeral: never fight the real server
     return Aria(cfg, **kwargs)
 
 
@@ -111,7 +112,7 @@ class Tools(unittest.TestCase):
     EXPECTED = {
         "get_weather", "get_time", "get_holidays", "get_trains", "web_search",
         "search_music_library", "play_music", "play_playlist", "music_control",
-        "add_to_library", "set_light", "set_brightness", "set_volume", "chime",
+        "add_to_library", "set_light", "set_pixels", "set_brightness", "set_volume", "chime",
         "speak_text", "set_timer", "set_alarm", "set_reminder", "list_alerts",
         "cancel_alert", "end_call", "remember", "recall", "forget",
     }

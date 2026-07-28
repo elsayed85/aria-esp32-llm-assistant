@@ -35,6 +35,7 @@ def make_aria(**kwargs):
     # matching — which is exactly the degraded path worth exercising by default.
     tmp = Path(tempfile.mkdtemp())
     kwargs.setdefault("db_path", tmp / "aria.db")
+    kwargs.setdefault("nudge_port", 0)       # ephemeral: never fight the real server
     return Aria(cfg, **kwargs)
 
 

@@ -71,11 +71,30 @@ export function applyStatus(s) {
     if (memHistory.length > MEM_POINTS) memHistory.shift();
     sparkline('sp_mem', memHistory);
     if (s.uptime_ms != null) setUptime(s.uptime_ms);
+    applyDiagnostics(s);
   } else {
     updateSignal(null);
     $('ipval').textContent = 'unreachable';
     uptimeAt = 0;
   }
+}
+
+/* The fields the firmware grew alongside per-pixel/expander control. Each answers a question
+   the panel previously couldn't: why the board restarted (a watchdog reboot used to be
+   indistinguishable from someone unplugging it), how warm the chip is running, and whether an
+   alarm is armed on the device itself — the one that still rings if this page is closed and the
+   Mac is asleep. All optional, so an older firmware just leaves them dashed. */
+function applyDiagnostics(s) {
+  if (s.reset) $('t_reset').textContent = 'since ' + s.reset + ' reset';
+  if (s.temp_c != null) {
+    $('t_temp').innerHTML = Math.round(s.temp_c) + ' <small>°C</small>';
+    $('t_temp').style.color = s.temp_c >= 80 ? 'var(--critical)'
+      : s.temp_c >= 65 ? 'var(--warning)' : '';
+  }
+  $('t_alarm').textContent = s.alarm || 'none';
+  $('t_alarm').style.color = s.alarm ? 'var(--good)' : 'var(--ink-2)';
+  // `alarm_fired` means it rang while nothing was listening — worth leaving on screen.
+  $('t_alarmf').textContent = s.alarm_fired ? 'rang while offline' : 'on-board RTC alarm';
 }
 
 export function applyRtc(s) {

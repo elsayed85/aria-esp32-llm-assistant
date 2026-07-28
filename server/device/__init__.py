@@ -6,7 +6,10 @@ goes through one lock in :class:`~server.device.client.BoardClient`.
 session has adopted a board and whether it last answered.
 """
 from .client import BoardClient
+from .clock import BoardClock
+from .events import NudgeListener
 from .presence import DevicePresence
 from .recorder import BoardRecorder
 
-__all__ = ["BoardClient", "BoardRecorder", "DevicePresence"]
+__all__ = ["BoardClient", "BoardClock", "BoardRecorder", "DevicePresence",
+           "NudgeListener"]

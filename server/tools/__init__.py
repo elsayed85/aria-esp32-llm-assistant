@@ -5,7 +5,7 @@ Layout:
   info.py     keyless information tools — weather / time / holidays / trains
   web.py      web_search, which Anthropic runs on its own side
   music.py    the local music library and the player
-  device.py   the board itself: mood light, brightness, volume, chime
+  device.py   the board itself: mood light, per-pixel ring, brightness, volume, chime
   speech.py   speak_text — a Gemini voice clip in any language
   alerts.py   timers, alarms and reminders
   memory.py   remember / recall / forget — facts that outlive the conversation
@@ -24,8 +24,8 @@ from .alerts import (CancelAlertTool, ListAlertsTool, SetAlarmTool, SetReminderT
 from .base import (UNKNOWN_TOOL, FunctionTool, ServerTool, Tool, ToolRegistry,
                    clamp_int, tool_schema)
 from .call import EndCallTool
-from .device import (ChimeTool, SetBrightnessTool, SetLightTool, SetVolumeTool,
-                     device_tools)
+from .device import (ChimeTool, SetBrightnessTool, SetLightTool, SetPixelsTool,
+                     SetVolumeTool, device_tools)
 from .info import HolidaysTool, TimeTool, TrainsTool, WeatherTool, info_tools
 from .memory import ForgetTool, RecallTool, RememberTool, memory_tools
 from .music import (AddToLibraryTool, MusicControlTool, PlayMusicTool, PlayPlaylistTool,
@@ -39,7 +39,7 @@ __all__ = ["Tool", "ServerTool", "FunctionTool", "ToolRegistry",
            "WebSearchTool",
            "SearchMusicLibraryTool", "PlayMusicTool", "PlayPlaylistTool",
            "MusicControlTool", "AddToLibraryTool", "music_tools",
-           "SetLightTool", "SetBrightnessTool", "SetVolumeTool", "ChimeTool",
+           "SetLightTool", "SetPixelsTool", "SetBrightnessTool", "SetVolumeTool", "ChimeTool",
            "device_tools",
            "RememberTool", "RecallTool", "ForgetTool", "memory_tools",
            "SpeakTextTool",

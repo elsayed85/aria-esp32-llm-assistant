@@ -108,8 +108,10 @@
         <div class="bars" id="t_bars"><i></i><i></i><i></i><i></i></div></div>
       <div class="tile"><div class="lbl">🧠 Free RAM</div><div class="val" id="t_mem">—</div>
         <svg class="spark" id="sp_mem" viewBox="0 0 120 24" preserveAspectRatio="none"></svg></div>
-      <div class="tile"><div class="lbl">⏱ Uptime</div><div class="val" id="t_up">—</div><div class="foot">since boot</div></div>
+      <div class="tile"><div class="lbl">⏱ Uptime</div><div class="val" id="t_up">—</div><div class="foot" id="t_reset">since boot</div></div>
       <div class="tile"><div class="lbl">🕰 Clock</div><div class="val" id="t_rtc" style="font-size:18px">—</div><div class="foot" id="t_rtcd">on-board RTC</div></div>
+      <div class="tile"><div class="lbl">🌡 Chip temp</div><div class="val" id="t_temp">—</div><div class="foot">ESP32-S3 core</div></div>
+      <div class="tile"><div class="lbl">⏰ Device alarm</div><div class="val" id="t_alarm" style="font-size:18px">—</div><div class="foot" id="t_alarmf">on-board RTC alarm</div></div>
       <div class="tile" style="grid-column:1/-1"><div class="lbl">🔌 I²C devices</div>
         <div class="val" id="t_scan" style="font-size:14px;font-weight:500;color:var(--ink-2);font-family:ui-monospace,Menlo,monospace">—</div></div>
     </div>

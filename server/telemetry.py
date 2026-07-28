@@ -17,17 +17,22 @@ the true UI state in case a transition event was lost.
 """
 import asyncio
 import json
+import time
 
 FIRST_DELAY = 1.0           # let the app finish starting before the first board round-trip
 POLL_WAIT = 0.4             # how long a poll waits for its turn on the wire before skipping
 POLL_TIMEOUT = 2.0          # and how long it waits for the answer: there's another poll in a
 POLL_TRIES = 1              # few seconds, so a miss must not hold the wire for a full retry
+#: how close a timer has to be before the board shows its countdown arc. Matches the firmware's
+#: TIMER_WINDOW_MS: one LED per remaining minute over seven LEDs.
+COUNTDOWN_WINDOW = 7 * 60
 
 
 class StatusPoller:
     """Owns the telemetry cadence and the last snapshot each new browser is replayed."""
 
-    def __init__(self, board, bus, states, presence, floor, call, period, rtc_every):
+    def __init__(self, board, bus, states, presence, floor, call, period, rtc_every,
+                 clock=None, scheduler=None):
         self.board = board
         self.bus = bus
         self.states = states
@@ -39,6 +44,12 @@ class StatusPoller:
         self.last_status = {}         # replayed to a dashboard that connects mid-session
         self.last_rtc = {}
         self._polls = 0
+        # The board's RTC/alarm, and the alerts worth mirroring into it. Both optional so a
+        # test can build a poller without them.
+        self.clock = clock
+        self.scheduler = scheduler
+        self._clock_synced = False
+        self._countdown = None        # the timer deadline the board has been told about
 
     # ---------- the loop ----------
     async def run(self):
@@ -53,8 +64,14 @@ class StatusPoller:
             await asyncio.sleep(self.period)
 
     async def tick(self):
-        """One cycle: watchdog, heartbeat, then telemetry if it's worth asking for."""
+        """One cycle: watchdog, clock upkeep, heartbeat, then telemetry if it's worth asking for."""
         await self.recover_if_stuck()
+        # Deliberately ABOVE the `watching` check. Everything below this line exists to feed a
+        # browser, so it rightly stops when no browser is connected — but the board's clock and
+        # its alarm are device state, and an alert that has to survive this process going away is
+        # least likely to have a dashboard open at the time. Gating it on someone watching would
+        # have meant the offline alarm only worked while it was least needed.
+        await self.keep_clock()
         if not self.bus.watching:
             return
         # Heartbeat the true UI state (WS-only, no board round-trip). If a 'state'
@@ -68,6 +85,59 @@ class StatusPoller:
         if self._polls % self.rtc_every == 0:
             await self.poll_rtc()
         self._polls += 1
+
+    async def keep_clock(self):
+        """Set the board's clock once, and keep its alarm pointed at the next alert.
+
+        This lives in the poller rather than at startup or in the scheduler for one practical
+        reason each: at startup the board may not be reachable yet, and the scheduler arms
+        alerts from worker threads and from the event loop — a blocking board command in either
+        place would stall something that matters. Here it is already on a timer, already off the
+        loop, and already only runs when the device is free.
+
+        Unlike the telemetry below it, this does NOT wait for the board to look reachable: a
+        board that has never answered a STATUS poll (because nobody was watching) would
+        otherwise never get its clock set. The clock's own commands are short and single-attempt
+        so an absent device costs a fraction of a second here, not a retry storm.
+        """
+        if self.clock is None or self.floor.streaming:
+            return
+        if not self._clock_synced:
+            if await asyncio.to_thread(self.clock.sync) is None:
+                return                     # unreachable this cycle; try again next time
+            self._clock_synced = True
+            if await asyncio.to_thread(self.clock.collect):
+                # It rang while nobody was listening. Say so rather than silently swallowing
+                # the one piece of evidence that the offline path worked.
+                await self.bus.emit("board", op="ALARM",
+                                    data="the device alarm rang while the server was down")
+        if self.scheduler is not None:
+            pending = self.scheduler.sorted_pending()
+            nxt = pending[0]["fire_at"] if pending else None
+            await asyncio.to_thread(self.clock.mirror, nxt)
+            await self.show_countdown(nxt)
+
+    async def show_countdown(self, fire_at):
+        """Tell the board how long the soonest timer has left, so it can show the arc itself.
+
+        The board counts down from an absolute deadline, so this tracks *which* deadline it has
+        been told about rather than how many seconds are left — otherwise the remaining seconds
+        would differ on every poll and this would write to the wire every few seconds for the
+        whole life of a timer. Instead there is one write when the soonest timer changes, one when
+        it comes within the window, and one to clear it. An idle system never writes at all.
+        """
+        remaining = None if fire_at is None else fire_at - time.time()
+        target = fire_at if (remaining is not None
+                             and 0 < remaining <= COUNTDOWN_WINDOW) else None
+        if target == self._countdown:
+            return
+        self._countdown = target
+        secs = 0 if target is None else max(1, int(target - time.time()))
+        try:
+            await asyncio.to_thread(self.board.command, "TIMER %d" % secs,
+                                    timeout=POLL_TIMEOUT, tries=POLL_TRIES, wait=POLL_WAIT)
+        except Exception:
+            self._countdown = None        # unknown board state: re-send next cycle
 
     def idle(self):
         """Is the board free to answer? Anything else owning it means don't ask."""

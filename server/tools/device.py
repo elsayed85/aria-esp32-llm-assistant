@@ -96,6 +96,58 @@ class SetLightTool(BoardTool):
         return self.report(resp, done, NEEDS_FIRMWARE_LIGHT)
 
 
+class SetPixelsTool(BoardTool):
+    """Paint the ring's seven LEDs individually.
+
+    Everything else here treats the ring as one lamp. This treats it as seven, which is what it
+    physically is — so "show me a traffic light", "half red half blue" or a three-dot progress
+    cue become possible instead of being flattened to an average colour.
+
+    Colours are taken by name from the same table as the mood light, so the vocabulary the model
+    has already learned for ``set_light`` transfers, and 'off' is a usable pixel value (that's
+    how you get gaps).
+    """
+
+    name = "set_pixels"
+    schema = tool_schema(
+        "set_pixels",
+        "Paint the device's 7-LED ring one LED at a time, for patterns a single colour can't "
+        "show. Give 1-7 colour names in order (use 'off' for a dark LED); fewer than 7 leaves "
+        "the rest dark. Omit `colors` to release the ring back to its normal animation.",
+        {"colors": {"type": "array", "items": {"type": "string"},
+                    "description": "Colour names in ring order, e.g. ['red','off','red']."}})
+
+    MAX = 7
+
+    def __init__(self, presence, bus):
+        super().__init__(presence)
+        self.bus = bus
+
+    def run(self, inp):
+        names = [str(c).strip().lower() for c in (inp.get("colors") or [])]
+        if not names:
+            resp = self.command("PIXOFF")
+            if resp is not None and not resp.startswith("ERR"):
+                self.bus.emit_threadsafe("mood", rgb=None)
+            return self.report(resp, "the ring is back to its normal animation")
+        if len(names) > self.MAX:
+            return "The ring has %d LEDs, so give me at most %d colours." % (self.MAX, self.MAX)
+        unknown = [n for n in names if n not in COLORS]
+        if unknown:
+            return ("I don't know the colour '%s'. Try %s."
+                    % (unknown[0], ", ".join(SUGGESTED)))
+        rgbs = [COLORS[n] for n in names]
+        frame = "".join("%02x%02x%02x" % rgb for rgb in rgbs)
+        resp = self.command("PIX %s" % frame)
+        if resp is not None and not resp.startswith("ERR"):
+            # Mirror the ring's dominant colour on the dashboard orb. The orb is one colour, so
+            # a per-pixel frame can only be approximated — the first lit LED is the honest
+            # choice: it's what a person looking at the ring would call "the colour".
+            lit = next((rgb for rgb in rgbs if any(rgb)), None)
+            self.bus.emit_threadsafe("mood", rgb=list(lit) if lit else None)
+        return self.report(resp, "the ring shows %s" % ", ".join(names))
+
+
 class SetBrightnessTool(BoardTool):
     name = "set_brightness"
     schema = tool_schema(
@@ -146,10 +198,10 @@ class ChimeTool(BoardTool):
 
 def device_tools(presence, bus):
     """Every board-control tool, ready to register."""
-    return [SetLightTool(presence, bus), SetBrightnessTool(presence),
-            SetVolumeTool(presence), ChimeTool(presence)]
+    return [SetLightTool(presence, bus), SetPixelsTool(presence, bus),
+            SetBrightnessTool(presence), SetVolumeTool(presence), ChimeTool(presence)]
 
 
-__all__ = ["BoardTool", "SetLightTool", "SetBrightnessTool", "SetVolumeTool", "ChimeTool",
-           "device_tools", "COLORS", "OFFLINE", "NO_DEVICE", "NEEDS_FIRMWARE",
+__all__ = ["BoardTool", "SetLightTool", "SetPixelsTool", "SetBrightnessTool", "SetVolumeTool",
+           "ChimeTool", "device_tools", "COLORS", "OFFLINE", "NO_DEVICE", "NEEDS_FIRMWARE",
            "NEEDS_FIRMWARE_LIGHT"]
