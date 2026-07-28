@@ -9,6 +9,8 @@ import time
 
 import anthropic
 
+from server.audio.dsp import split_sentences
+
 # The model marks the start of its spoken reply with ((a delivery cue)) — a short tone note
 # that drives the TTS voice. Bounded length so a stray "((" in real prose isn't eaten.
 CUE = re.compile(r"\(\((.{1,60}?)\)\)\s*")
@@ -16,6 +18,67 @@ CUE = re.compile(r"\(\((.{1,60}?)\)\)\s*")
 FALLBACK_REPLY = "Sorry, I got a little tangled up there."
 OFFLINE_REPLY = "I can't reach the network right now — please try again in a moment."
 OFFLINE_DELIVERY = "apologetic and brief"
+
+#: How far into a streamed reply we keep waiting for a delivery cue before deciding there
+#: isn't one. The cue is emitted first when it's emitted at all, so anything past this is prose.
+CUE_GRACE_CHARS = 80
+
+
+class FirstSentence:
+    """Watches a streaming reply and reports its first complete sentence, once.
+
+    This is what buys the latency: the caller can start synthesising speech for sentence one
+    while the model is still writing sentence three. Nothing else about the reply is streamed
+    out, deliberately — the board re-pre-buffers ~0.4 s at the start of every playback (see
+    ``Speech.plan``), so speaking sentence-by-sentence would trade one wait at the start for an
+    audible gap before every sentence. Two clips, with the first one started early, is the shape
+    that actually sounds better.
+
+    Two things gate the report:
+
+    * **the delivery cue.** ``((warm and brief))`` marks the start of the spoken reply, and TTS
+      needs the cue *before* it can synthesise anything, so nothing is reported until the cue has
+      been seen (or enough prose has gone by to prove there isn't one).
+    * **tool use.** If the model opens a tool call in this message, whatever text came first was
+      preamble, not the answer — so reporting stops. Without this, "let me check that" could be
+      spoken as though it were the reply.
+    """
+
+    def __init__(self, on_sentence):
+        self.on_sentence = on_sentence
+        self.buffer = ""
+        self.delivery = None
+        self.spoken_from = None      # index in `buffer` where the spoken reply starts
+        self.reported = False
+        self.disabled = False
+
+    def disable(self):
+        """A tool call started: stop looking. Anything buffered was preamble."""
+        self.disabled = True
+
+    def feed(self, delta):
+        """Absorb one text delta and report the first sentence if it's now complete."""
+        if self.disabled or self.reported:
+            return
+        self.buffer += delta
+        if self.spoken_from is None:
+            m = CUE.search(self.buffer)
+            if m:
+                self.delivery = m.group(1).strip()
+                self.spoken_from = m.end()
+            elif len(self.buffer) < CUE_GRACE_CHARS and "((" not in self.buffer:
+                return               # might still be coming
+            elif "((" in self.buffer:
+                return               # a cue is open but unterminated: wait for the ))
+            else:
+                self.spoken_from = 0  # no cue in this reply; the default delivery applies
+        body = self.buffer[self.spoken_from:]
+        # split_sentences merges short fragments, so ">1 chunk" means chunk 0 is genuinely
+        # finished rather than "Dr." having been mistaken for a sentence end.
+        chunks = split_sentences(body)
+        if len(chunks) > 1:
+            self.reported = True
+            self.on_sentence(chunks[0], self.delivery)
 
 
 class Brain:
@@ -92,15 +155,24 @@ class Brain:
         return prompt
 
     # ---------- one turn ----------
-    def reply(self, text):
-        """Run the tool-use loop and return ``(reply, delivery_cue)``."""
+    def reply(self, text, on_sentence=None, on_delta=None):
+        """Run the tool-use loop and return ``(reply, delivery_cue)``.
+
+        ``on_sentence(sentence, delivery)`` fires at most once, the moment the reply's first
+        sentence is complete — the caller uses it to start text-to-speech while the model is
+        still writing. ``on_delta(text)`` fires for every streamed fragment, which is what lets
+        the dashboard show the reply appearing for real instead of animating it afterwards.
+
+        Both are optional, and passing neither takes the original non-streaming path. Both are
+        called on **this** thread (the caller's worker thread), so they must not block.
+        """
         delivery = self.default_delivery
         messages = self.history + [{"role": "user", "content": text}]
         reply = FALLBACK_REPLY
         using_tools = False          # ring goes orange while a tool / web search runs
         try:
             for round_no in range(self.tool_rounds):     # bounded: never loop forever
-                response = self._ask(messages)
+                response = self._ask(messages, on_sentence, on_delta)
                 self._debug("[CLAUDE] round %d stop=%s" % (round_no, response.stop_reason))
                 if response.stop_reason in ("pause_turn", "tool_use") and not using_tools:
                     using_tools = True
@@ -126,13 +198,47 @@ class Brain:
         self._remember(text, reply)
         return reply, delivery
 
-    def _ask(self, messages):
+    def _ask(self, messages, on_sentence=None, on_delta=None):
         started = time.time()
-        response = self.client.messages.create(
-            model=self.model, max_tokens=self.max_tokens,
-            system=self.system_prompt(), messages=messages, tools=self.tools.schemas())
+        if on_sentence is None and on_delta is None:
+            response = self.client.messages.create(
+                model=self.model, max_tokens=self.max_tokens,
+                system=self.system_prompt(), messages=messages, tools=self.tools.schemas())
+        else:
+            response = self._ask_streaming(messages, on_sentence, on_delta)
         self._debug("[CLAUDE]   api=%.1fs" % (time.time() - started))
         return response
+
+    def _ask_streaming(self, messages, on_sentence, on_delta):
+        """Same request, consumed as a stream so the first sentence can leave early.
+
+        Falls back to the blocking call if the SDK has no ``messages.stream`` — the streamed and
+        unstreamed paths return the same final message object, so nothing downstream can tell
+        which one ran, and a scripted test client keeps working.
+        """
+        if not hasattr(self.client.messages, "stream"):
+            return self.client.messages.create(
+                model=self.model, max_tokens=self.max_tokens,
+                system=self.system_prompt(), messages=messages, tools=self.tools.schemas())
+        watcher = FirstSentence(on_sentence) if on_sentence else None
+        with self.client.messages.stream(
+                model=self.model, max_tokens=self.max_tokens,
+                system=self.system_prompt(), messages=messages,
+                tools=self.tools.schemas()) as stream:
+            for event in stream:
+                kind = getattr(event, "type", None)
+                if kind == "content_block_start":
+                    if getattr(event.content_block, "type", None) == "tool_use" and watcher:
+                        watcher.disable()
+                elif kind == "content_block_delta":
+                    delta = getattr(event.delta, "text", None)
+                    if delta is None:
+                        continue                   # a tool-input JSON delta, not prose
+                    if watcher:
+                        watcher.feed(delta)
+                    if on_delta:
+                        on_delta(delta)
+            return stream.get_final_message()
 
     def _run_tools(self, response):
         """Execute every client tool the model asked for; return the messages to append."""
@@ -158,4 +264,5 @@ class Brain:
         return reply, delivery
 
 
-__all__ = ["Brain", "CUE", "FALLBACK_REPLY", "OFFLINE_REPLY", "OFFLINE_DELIVERY"]
+__all__ = ["Brain", "FirstSentence", "CUE", "CUE_GRACE_CHARS", "FALLBACK_REPLY",
+           "OFFLINE_REPLY", "OFFLINE_DELIVERY"]

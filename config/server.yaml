@@ -25,7 +25,9 @@ models:
   llm_max_tokens: 500
   tool_rounds: 8                      # max Claude tool-call rounds per turn
   history_turns: 20                   # conversation turns remembered (bounds cost/latency)
-  stt: "whisper-1"
+  # Measured on the same 5s clip: whisper-1 2098ms, gpt-4o-mini-transcribe 1458ms,
+  # gpt-4o-transcribe 1249ms. Transcription is on the critical path of every spoken turn.
+  stt: "gpt-4o-transcribe"
   stt_language: "en"
   tts: "gpt-4o-mini-tts"
   tts_voice: "nova"                  # env BOARD_VOICE overrides
@@ -48,4 +50,4 @@ voice:
   disconnect_line: "Going offline. Talk soon."
 
 # Verbose per-turn timing/trace. Env ARIA_DEBUG overrides.
-debug: false
+debug: true

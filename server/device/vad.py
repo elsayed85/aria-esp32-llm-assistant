@@ -150,6 +150,23 @@ class TrailingSilenceVad:
     def windows(self):
         return self._n
 
+    @property
+    def last_loud(self):
+        """Index of the last window with real sound in it, or -1 if nothing yet.
+
+        Exposed so a caller can tell whether speech *resumed* after it acted on a pause: if this
+        hasn't moved, the silence run is the same one, and anything decided at the start of it
+        still holds. That's what makes speculative transcription safe.
+        """
+        return self._last_loud
+
+    @property
+    def silence_ms_so_far(self):
+        """Length of the current trailing-silence run in ms; 0 while still speaking."""
+        if not self.heard:
+            return 0
+        return max(0, (self._n - 1 - self._last_loud) * WINDOW_MS)
+
     def feed(self, rms):
         """Consume one window's RMS. Returns True when the utterance is complete."""
         idx = self._n

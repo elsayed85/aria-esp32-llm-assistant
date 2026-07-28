@@ -17,15 +17,16 @@ const TYPE_CHARS = 2,
 
 let speechTimer,
   speechSwap,
-  typingEl = null;
+  typingEl = null,
+  liveBub = null; // the bubble currently being streamed into, if any
 
 export function scrollConvo() {
   const c = $("convo");
   c.scrollTop = c.scrollHeight;
 }
 
-/** The bubble in the transcript. Aria's is typed in; yours appears at once. */
-export function bubble(who, text, cls) {
+/** Append an empty bubble and return it. */
+function openBubble(cls) {
   const e = $("empty");
   if (e) e.remove();
   hideTyping();
@@ -37,6 +38,33 @@ export function bubble(who, text, cls) {
   bub.className = "bub";
   d.appendChild(bub);
   $("convo").appendChild(d);
+  return bub;
+}
+
+/* A fragment of the reply, as the model generates it. Real streaming, so the text appears at
+   the pace it is actually being written — which is also why it does NOT use typeInto: animating
+   text that has already arrived would only add lag on top of the real thing. */
+export function replyDelta(text) {
+  if (!liveBub) liveBub = openBubble("aria");
+  liveBub.textContent += text;
+  scrollConvo();
+}
+
+/** The bubble in the transcript. Aria's is typed in; yours appears at once. */
+export function bubble(who, text, cls) {
+  // A streamed reply already has its bubble on screen — finish it with the authoritative text
+  // rather than adding a second copy. The last few characters never arrive as a delta (they sit
+  // below the coalescing threshold), so this is also what completes it.
+  if (cls === "aria" && liveBub) {
+    liveBub.textContent = text;
+    liveBub = null;
+    scrollConvo();
+    return;
+  }
+  // A new user line means any half-streamed reply above it is orphaned — drop the handle so the
+  // next reply opens its own bubble instead of back-filling one that now sits in the wrong place.
+  if (cls === "you") liveBub = null;
+  const bub = openBubble(cls);
   if (cls === "aria") typeInto(bub, text);
   else {
     bub.textContent = text;

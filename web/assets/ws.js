@@ -4,7 +4,7 @@
    your words, replies, telemetry, alerts and now-playing. On reconnect the server replays the
    current truth (state, call, status, rtc, alerts, now-playing), so the UI resyncs itself
    rather than waiting for something to happen. */
-import { bubble, flashSpeech } from "./chat.js";
+import { bubble, flashSpeech, replyDelta } from "./chat.js";
 import { setCallUI } from "./interact.js";
 import { applyMood, setLevel } from "./motion.js";
 import { applyNowPlaying, applyNowProgress } from "./music.js";
@@ -76,6 +76,9 @@ export function connectWS() {
       case "you":
         bubble("You", m.text, "you");
         flashSpeech(m.text, "you");
+        break;
+      case "reply_delta":
+        replyDelta(m.text);
         break;
       case "reply":
         bubble("Aria", m.text, "aria");
