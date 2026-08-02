@@ -377,7 +377,8 @@ Then the main view ([screenshot at the top](#aria--an-esp32-s3-voice-assistant))
 ### 2. Install
 
 ```bash
-git clone <your-repo-url> iot && cd iot
+git clone https://github.com/elsayed85/aria-esp32-llm-assistant.git
+cd aria-esp32-llm-assistant
 python3 -m venv .venv
 ./.venv/bin/pip install -r requirements.txt
 ```
