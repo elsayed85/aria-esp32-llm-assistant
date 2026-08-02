@@ -215,6 +215,25 @@ class AlarmMirror(unittest.TestCase):
         self.board.replies["ALARMGET"] = json.dumps({"armed": "07:00", "fired": 0})
         self.assertFalse(self.clock.collect())
 
+    # ---- picking which pending alert to mirror ----
+    def test_pick_takes_the_soonest_alert_it_can_actually_hold(self):
+        pending = [{"fire_at": self.now + 30}, {"fire_at": self.now + 3600}]
+        self.assertEqual(self.clock.pick(pending, self.now), self.now + 3600)
+
+    def test_a_short_timer_no_longer_displaces_the_backup_for_a_later_alert(self):
+        """Handing over the soonest alert blindly was a real gap: a 30-second timer is
+        declined, the decline clears the alarm, and the reminder three hours out — the one
+        that actually needed a backstop — silently lost it until the timer fired."""
+        pending = [{"fire_at": self.now + 30}, {"fire_at": self.now + 3600}]
+        self.assertTrue(self.clock.mirror(self.clock.pick(pending, self.now), self.now))
+        when = time.localtime(self.now + 3600)
+        self.assertEqual(self.board.sent("ALARM"),
+                         ["ALARM %02d:%02d %d" % (when.tm_hour, when.tm_min, when.tm_mday)])
+
+    def test_pick_is_none_when_nothing_is_worth_mirroring(self):
+        self.assertIsNone(self.clock.pick([{"fire_at": self.now + 30}], self.now))
+        self.assertIsNone(self.clock.pick([], self.now))
+
 
 class RecordingBus:
     def __init__(self):
@@ -297,6 +316,23 @@ class PollerKeepsTheClock(unittest.TestCase):
         self.assertEqual(board.sent("ALARM"),
                          ["ALARM %02d:%02d %d" % (when.tm_hour, when.tm_min, when.tm_mday)])
 
+    def test_the_countdown_ring_still_follows_the_soonest_timer(self):
+        """The two "next"s are different questions: a 90-second timer is too short to mirror
+        into a clock that matches to the minute, and is exactly the one the ring should be
+        counting down. Conflating them cost one or the other."""
+        now = time.time()
+        board = FakeBoard({"RTC": rtc_reply(now)})
+        poller = self.make(clock=BoardClock(board),
+                           scheduler=FakeScheduler([{"fire_at": now + 90},
+                                                    {"fire_at": now + 3600}]))
+        asyncio.run(poller.keep_clock())
+        when = time.localtime(now + 3600)              # armed: the one the RTC can hold
+        self.assertEqual(board.sent("ALARM"),
+                         ["ALARM %02d:%02d %d" % (when.tm_hour, when.tm_min, when.tm_mday)])
+        timer = poller.board.sent("TIMER")              # counted down: the soonest one
+        self.assertEqual(len(timer), 1)
+        self.assertIn(int(timer[0].split()[1]), range(88, 91))
+
     def test_an_empty_schedule_leaves_the_board_alone(self):
         board = FakeBoard({"RTC": rtc_reply(time.time())})
         poller = self.make(clock=BoardClock(board), scheduler=FakeScheduler([]))
@@ -304,6 +340,50 @@ class PollerKeepsTheClock(unittest.TestCase):
         self.assertEqual(board.sent("ALARM"), [])
         self.assertEqual(board.sent("ALARMOFF"), [])
         self.assertEqual(board.sent("TIMER"), [])      # nor for the countdown ring
+
+
+class AlarmTileExplainsItself(unittest.TestCase):
+    """Why the ⏰ tile reads the way it does.
+
+    An empty alarm is a perfectly normal answer — the RTC matches to the minute, so short
+    timers are left to the server — but on screen, with no reason next to it, "none" is
+    indistinguishable from a feature that doesn't work. That is exactly how it read: a timer
+    set by voice fired perfectly while the tile never moved.
+    """
+
+    def make(self, pending=(), mirrored=None):
+        poller = StatusPoller(FakeBoard(), RecordingBus(), None, None, FakeFloor(), None,
+                              period=5, rtc_every=4, clock=BoardClock(FakeBoard()),
+                              scheduler=FakeScheduler(list(pending)))
+        poller.clock.mirrored = mirrored
+        return poller
+
+    def test_an_armed_alarm_names_what_it_is_backing_up(self):
+        now = time.time()
+        poller = self.make([{"fire_at": now + 3600, "label": "Bread out of the oven"}],
+                           mirrored=now + 3600)
+        self.assertEqual(poller.alarm_note(), "backing up: Bread out of the oven")
+
+    def test_a_short_timer_says_why_there_is_no_alarm(self):
+        poller = self.make([{"fire_at": time.time() + 45, "label": "pasta"}])
+        self.assertIn("too soon", poller.alarm_note())
+
+    def test_a_distant_alert_says_that_instead(self):
+        poller = self.make([{"fire_at": time.time() + MAX_LEAD + 60, "label": "renew"}])
+        self.assertIn("too far", poller.alarm_note())
+
+    def test_nothing_pending_needs_no_excuse(self):
+        self.assertIsNone(self.make([]).alarm_note())
+
+    def test_a_mirrorable_alert_is_not_explained_away_before_it_is_armed(self):
+        """It gets armed in this same cycle; a reason would be wrong a second later."""
+        self.assertIsNone(self.make([{"fire_at": time.time() + 3600, "label": "x"}])
+                          .alarm_note())
+
+    def test_no_clock_or_no_scheduler_says_nothing(self):
+        poller = StatusPoller(FakeBoard(), RecordingBus(), None, None, FakeFloor(), None,
+                              period=5, rtc_every=4)
+        self.assertIsNone(poller.alarm_note())
 
 
 class CountdownRing(unittest.TestCase):

@@ -69,6 +69,21 @@ class BoardTelemetry(ApiBase):
             self.assertEqual(r.status_code, 503)
             self.assertTrue(r.json()["busy"])
 
+    def test_busy_names_the_activity_holding_the_board(self):
+        """"Busy" alone left the dashboard guessing, and it guessed wrong: the I2C tile
+        announced "playing music" at every 503, including the ones raised while Aria was
+        simply speaking."""
+        for activity in (sess.SPEECH, sess.MUSIC, sess.ALERT, sess.UPLOAD):
+            with self.streaming(activity):
+                r = self.client.get("/api/board/scan")
+                self.assertEqual(r.status_code, 503, activity)
+                self.assertEqual(r.json()["activity"], activity)
+
+    def test_a_busy_write_names_the_activity_too(self):
+        with self.streaming(sess.SPEECH):
+            self.assertEqual(self.client.post("/api/vol", json={"v": 55}).json()["activity"],
+                             sess.SPEECH)
+
 
 class DirectBoardControls(ApiBase):
 

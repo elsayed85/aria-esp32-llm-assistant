@@ -329,6 +329,17 @@ class Client(unittest.TestCase):
         c = BoardClient("127.0.0.1", 1, fs=16000)
         self.assertFalse(c.probe(timeout=0.2, tries=2))
 
+    def test_a_busy_wire_probes_as_online_without_waiting_it_out(self):
+        """A held lock means something is mid-transaction with the board — the strongest
+        evidence of reachability there is. This used to block on the lock unbounded and then
+        report *offline*, so a probe during a 15s recording made the picker say "Device
+        offline" and a page refreshed mid-turn fell back to it."""
+        c = BoardClient("127.0.0.1", 1, fs=16000)      # nothing listening: a real probe fails
+        with c._lock:
+            t0 = time.time()
+            self.assertTrue(c.probe(wait=0.2))
+            self.assertLess(time.time() - t0, 1.0)
+
     def test_probe_retries_before_giving_up(self):
         """A board on a WiFi extender can miss the first connect (ARP warmup)."""
         c = BoardClient("127.0.0.1", 1, fs=16000)
