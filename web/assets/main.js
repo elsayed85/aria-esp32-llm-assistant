@@ -5,6 +5,7 @@
    dashboard has no build step, by design), and those resolve against `window`, which a module's
    scope is not. So the handler surface the markup depends on is listed explicitly in one place
    rather than every function being an implicit global, which is what app.js used to be. */
+import { bindAlerts } from "./alerts.js";
 import { clearMem } from "./chat.js";
 import {
   bindChrome,
@@ -155,6 +156,7 @@ expose();
 bindChrome();
 bindOrb();
 bindPlayer();
+bindAlerts();
 setState("idle");
 initViz();
 connectWS();

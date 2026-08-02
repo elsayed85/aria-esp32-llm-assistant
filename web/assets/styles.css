@@ -186,6 +186,25 @@
   .btn.wide{width:100%;justify-content:center;display:flex}
   .sect-label{font-size:11px;text-transform:uppercase;letter-spacing:.1em;color:var(--muted);margin:2px 0 -4px}
 
+  /* ---- pending timers / alarms ---- */
+  .alerts{display:flex;flex-direction:column;gap:6px}
+  .alrow{display:flex;align-items:center;gap:9px;padding:9px 11px;border-radius:11px;
+    background:var(--glass);border:1px solid var(--line)}
+  .alrow.ring{border-color:rgba(245,165,36,.55);background:linear-gradient(135deg,rgba(245,165,36,.18),rgba(245,165,36,.06));
+    animation:alpulse 1.6s ease-in-out infinite}
+  .alrow .ali{font-size:12px;color:#8ab4ff}
+  .alrow.ring .ali{color:#f5a524}
+  .alrow .alt{flex:1;font-size:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .alrow .alc{font-size:12px;color:var(--ink-2);font-variant-numeric:tabular-nums}
+  .alrow.ring .alc{color:#f5a524}
+  .alb{border:1px solid var(--line);background:transparent;color:var(--ink-2);border-radius:8px;
+    padding:3px 8px;font-size:11px;line-height:1.5;transition:.16s}
+  .alb:hover{border-color:var(--line-strong);color:var(--ink);background:var(--glass-2)}
+  .alb.stop{color:#ff9a9a;border-color:rgba(226,59,59,.4)}
+  .alempty{padding:11px;text-align:center;color:var(--muted);font-size:12px;
+    border:1px dashed var(--line);border-radius:11px}
+  @keyframes alpulse{0%,100%{opacity:1}50%{opacity:.72}}
+
   /* ---- device picker / boot ---- */
   #picker{position:fixed;inset:0;z-index:60;display:flex;align-items:center;justify-content:center;padding:24px;
     background:radial-gradient(120% 90% at 50% 40%,rgba(10,14,24,.6),rgba(4,6,11,.85));

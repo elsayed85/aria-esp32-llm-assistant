@@ -11,6 +11,22 @@ import { $ } from './util.js';
 const MEM_POINTS = 16;                 // sparkline history length
 const memHistory = [];
 let uptimeBase = 0, uptimeAt = 0, clockBase = null, clockAt = 0;
+let scanStale = false;                 // the last scan was refused; retake it when the board frees
+
+/* A board route answering 503 means the device is FINE and something else is using it — a
+   reply, a track, a ringing timer, an uploaded clip. The server names which (`activity`), so
+   the panel stops guessing: this tile used to announce "playing music" at anything busy, which
+   is what it said while Aria was simply speaking. */
+const BUSY_WHO = {
+  speech: 'Aria is talking',
+  music: 'playing music',
+  alert: 'a timer is ringing',
+  upload: 'playing a clip',
+};
+
+function busyNote(s) {
+  return '⏸ paused — ' + (BUSY_WHO[s && s.activity] || 'the device is busy');
+}
 
 /* ---------- signal ---------- */
 export function updateSignal(rssi) {
@@ -72,6 +88,10 @@ export function applyStatus(s) {
     sparkline('sp_mem', memHistory);
     if (s.uptime_ms != null) setUptime(s.uptime_ms);
     applyDiagnostics(s);
+    // The I2C tile is the one tile nothing pushes. A snapshot only arrives when the board is
+    // free, so it is also the proof that a scan refused as "busy" can be retaken now — without
+    // this, "⏸ paused" stayed on screen until someone pressed Scan again.
+    if (scanStale) scan();
   } else {
     updateSignal(null);
     $('ipval').textContent = 'unreachable';
@@ -91,10 +111,25 @@ function applyDiagnostics(s) {
     $('t_temp').style.color = s.temp_c >= 80 ? 'var(--critical)'
       : s.temp_c >= 65 ? 'var(--warning)' : '';
   }
-  $('t_alarm').textContent = s.alarm || 'none';
+  $('t_alarm').textContent = fmtAlarm(s.alarm);
   $('t_alarm').style.color = s.alarm ? 'var(--good)' : 'var(--ink-2)';
-  // `alarm_fired` means it rang while nothing was listening — worth leaving on screen.
-  $('t_alarmf').textContent = s.alarm_fired ? 'rang while offline' : 'on-board RTC alarm';
+  // `alarm_fired` means it rang while nothing was listening — worth leaving on screen. Failing
+  // that, `alarm_why` explains an empty tile: "none" alone reads as broken, when most of the
+  // time it means the next timer is too short to be worth a clock that matches to the minute.
+  $('t_alarmf').textContent = s.alarm_fired ? 'rang while offline'
+    : (s.alarm_why || 'on-board RTC alarm');
+}
+
+/** The board answers "HH:MM", or "HH:MM on 14" when the alarm is pinned to a day of the
+    month. That bare number is meaningless on screen, so it becomes today/tomorrow/a date. */
+function fmtAlarm(alarm) {
+  if (!alarm) return 'none';
+  const m = /^(\d{2}:\d{2})(?: on (\d{1,2}))?$/.exec(alarm);
+  if (!m) return alarm;
+  if (!m[2]) return m[1] + ' daily';
+  const day = +m[2], today = new Date().getDate();
+  const tomorrow = new Date(Date.now() + 86400000).getDate();
+  return m[1] + (day === today ? '' : day === tomorrow ? ' tomorrow' : ' on the ' + day + 'th');
 }
 
 export function applyRtc(s) {
@@ -126,18 +161,34 @@ setInterval(() => {
 
 /* ---------- one-off reads ---------- */
 export async function scan() {
-  const s = await fetch('/api/board/scan').then(r => r.json());
-  $('t_scan').textContent = (s && s.busy) ? '⏸ paused — playing music'
-    : (Array.isArray(s) ? s.join('  ') : (s.raw || JSON.stringify(s)));
+  let s;
+  try { s = await fetch('/api/board/scan').then(r => r.json()); }
+  catch (e) { $('t_scan').textContent = 'unreachable'; return; }
+  scanStale = !!(s && s.busy);
+  // A board that didn't answer comes back as {error}. Printing the whole object put a raw
+  // JSON blob in the tile; the sentence inside it is the only part worth showing.
+  $('t_scan').textContent = scanStale ? busyNote(s)
+    : Array.isArray(s) ? s.join('  ')
+    : (s && (s.raw || s.error)) || JSON.stringify(s);
 }
 
 export async function refreshStatus() {
-  try { applyStatus(await fetch('/api/board/status').then(r => r.json())); }
-  catch (e) { updateSignal(null); }
+  try {
+    const r = await fetch('/api/board/status');
+    // Busy is not offline. This used to fall through to applyStatus, which found no `ip` in
+    // the 503 body and painted the whole panel "unreachable" — for a board that was awake and
+    // mid-sentence. The poller pushes a real snapshot within a cycle; leave the tiles alone.
+    if (r.status === 503) return;
+    applyStatus(await r.json());
+  } catch (e) { updateSignal(null); }
 }
 
 export async function refreshRtc() {
-  try { applyRtc(await fetch('/api/board/rtc').then(r => r.json())); } catch (e) {}
+  try {
+    const r = await fetch('/api/board/rtc');
+    if (r.status === 503) return;
+    applyRtc(await r.json());
+  } catch (e) {}
 }
 
 export async function refreshAll() {

@@ -4,6 +4,7 @@
    your words, replies, telemetry, alerts and now-playing. On reconnect the server replays the
    current truth (state, call, status, rtc, alerts, now-playing), so the UI resyncs itself
    rather than waiting for something to happen. */
+import { applyAlerts } from "./alerts.js";
 import { bubble, flashSpeech, replyDelta } from "./chat.js";
 import { setCallUI } from "./interact.js";
 import { applyMood, setLevel } from "./motion.js";
@@ -18,18 +19,6 @@ const BACKOFF_START = 1000,
   BACKOFF_MAX = 15000,
   BACKOFF_GROW = 1.7;
 let backoff = BACKOFF_START;
-
-/* Timers/alarms: surface a ringing alert so the event is never silently dropped. */
-let ringing = new Set();
-
-export function applyAlerts(items) {
-  items = items || [];
-  for (const a of items) {
-    if (a.ringing && !ringing.has(a.id))
-      toast("⏰ " + (a.label || "Timer"), true);
-  }
-  ringing = new Set(items.filter((a) => a.ringing).map((a) => a.id));
-}
 
 export function connectWS() {
   const ws = new WebSocket(
