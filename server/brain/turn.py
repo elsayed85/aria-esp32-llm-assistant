@@ -140,7 +140,7 @@ class TurnRunner:
     """Runs turns. Holds no state of its own beyond the queued multilingual clip."""
 
     def __init__(self, brain, speech, stt, recorder, board, bus, states, floor,
-                 listen_gate, player, ears=None, in_call=None, debug=None):
+                 listen_gate, player, ears=None, in_call=None, debug=None, activity=None):
         self.brain = brain
         self.speech = speech
         self.stt = stt
@@ -154,7 +154,19 @@ class TurnRunner:
         self.ears = ears                          # Gemini Live, or None -> board VAD
         self._in_call = in_call or (lambda: False)
         self._debug = debug or (lambda msg: None)
+        # The dashboard's narrator (server/pipeline.py). This class runs the stages that were
+        # previously invisible — the endpoint wait, the speculative transcript, the early head
+        # clip — so it's the one that has anything interesting to say. Optional and inert.
+        self.activity = activity
         self._pending_speech = None               # wav queued by the speak_text tool
+
+    # ---------- narration ----------
+    def _step(self, name):
+        return None if self.activity is None else self.activity.step_start(name)
+
+    def _step_end(self, name, token, **meta):
+        if self.activity is not None and token is not None:
+            self.activity.step_end(name, token, **meta)
 
     # ---------- a full turn ----------
     async def respond(self, text):
@@ -165,6 +177,9 @@ class TurnRunner:
         counts as *streaming* while audio is really playing, which is what the telemetry
         poller and the busy responses check.
         """
+        if self.activity is not None:
+            # A spoken turn was opened by listen(); a typed one starts here.
+            self.activity.ensure_turn("typed")
         async with self.floor.claim(sess.SPEECH) as lease:
             loop = asyncio.get_running_loop()
             # The reply is streamed for two independent reasons: the first sentence goes to TTS
@@ -183,6 +198,8 @@ class TurnRunner:
                 head.abandon()
                 await self.bus.emit("error", msg="speak: %s" % e)
             await self.play_pending(lease)
+        if self.activity is not None:
+            self.activity.end_turn()
         if self.player.queue and not self.player.running:
             # Started after releasing the floor, so the player can take it immediately.
             self.player.start()
@@ -253,6 +270,8 @@ class TurnRunner:
         """One hands-free listening turn. Returns the transcript, or ''."""
         self.listen_gate.reset()
         in_call = self._in_call()
+        if self.activity is not None:
+            self.activity.begin_turn("call" if in_call else "orb")
         await self.states.set("listening")
         loop = asyncio.get_running_loop()
         on_level = self._level_reporter(loop)
@@ -270,6 +289,7 @@ class TurnRunner:
 
     async def _listen_with_ears(self, loop, on_level, should_stop, in_call, hangup_check):
         """Gemini Live. Returns the transcript, or None if it failed and we should fall back."""
+        step = self._step("listen")
         try:
             text = await self.ears.listen(
                 self.board, loop, on_level=on_level, should_stop=should_stop,
@@ -278,10 +298,16 @@ class TurnRunner:
                 # 'go' beep — a cue before every hands-free turn is just noise.
                 hangup_check=(hangup_check if in_call else None), beep=not in_call)
         except Exception as e:
+            # Worth showing as its own outcome: "ears failed, fell back" is a different story
+            # from "you said nothing", and the two used to look identical on the dashboard.
+            self._step_end("listen", step, via="ears", failed=True)
             await self.bus.emit("error",
                                 msg="gemini ears failed (%s) — using fallback VAD" % e)
             return None
         await self.bus.emit("level", v=0)
+        # Gemini transcribes as it listens, so there is no separate transcribe stage here —
+        # which is precisely the thing this path buys, and now the timeline shows it.
+        self._step_end("listen", step, via="ears", heard=bool(text))
         if not text:
             return ""
         await self.states.set("thinking")
@@ -290,15 +316,23 @@ class TurnRunner:
     async def _listen_with_board_vad(self, on_level, should_stop, in_call):
         """Fallback: the board's energy VAD plus Whisper."""
         wav = scratch("rec_vad")
+        listen = self._step("listen")
         try:
             res = await asyncio.to_thread(
                 self.recorder.record_vad, wav, LISTEN_MAX_SECS, VAD_SILENCE_MS,
                 VAD_START_TIMEOUT_MS, on_level, should_stop, not in_call)
             await self.bus.emit("level", v=0)
-            if not res.get("heard"):
+            heard = bool(res.get("heard"))
+            self._step_end("listen", listen, via="vad", heard=heard)
+            if not heard:
                 return ""
             await self.states.set("thinking")
-            return (await asyncio.to_thread(self.stt.transcribe, wav)) or ""
+            # Serial here, unlike the press-to-talk path below: nothing hinted that the
+            # utterance was ending, so there was no window to transcribe into.
+            stt = self._step("transcribe")
+            text = (await asyncio.to_thread(self.stt.transcribe, wav)) or ""
+            self._step_end("transcribe", stt, speculative=False)
+            return text
         finally:
             discard(wav)
 
@@ -309,36 +343,50 @@ class TurnRunner:
         stages that used to run back to back now run together.
         """
         self.listen_gate.reset()
+        if self.activity is not None:
+            self.activity.begin_turn("button")
         await self.states.set("listening")
         loop = asyncio.get_running_loop()
         on_level = self._level_reporter(loop)
         wav = scratch("rec_ptt")
         early = EarlyTranscript(self.stt, loop)
+        listen = self._step("listen")
         try:
             res = await asyncio.to_thread(
                 self.recorder.record_ptt, wav, LISTEN_MAX_SECS, PTT_SILENCE_MS,
                 on_level, lambda: self.listen_gate.stopped, True,
                 scratch("rec_hint"), early.start)
             await self.bus.emit("level", v=0)
-            if res.get("dur", 0) < PTT_MIN_SECS:      # essentially nothing captured
+            heard = res.get("dur", 0) >= PTT_MIN_SECS
+            self._step_end("listen", listen, via="ptt", heard=heard)
+            if not heard:                             # essentially nothing captured
                 early.abandon()
                 return ""
             await self.states.set("thinking")
+            stt = self._step("transcribe")
             if res.get("hint_valid"):
                 # No speech resumed after the hint, so the head start covers the whole utterance.
                 text = await early.text()
                 if text is not None:
                     self._debug("[STT] used the head-start transcript")
+                    # The speculative hit is the whole point of this path and has never been
+                    # visible anywhere but a debug line. Marked, so the timeline can show a
+                    # near-zero transcribe stage and say why it was near zero.
+                    self._step_end("transcribe", stt, speculative=True)
                     return text
             early.abandon()
-            return (await asyncio.to_thread(self.stt.transcribe, wav)) or ""
+            text = (await asyncio.to_thread(self.stt.transcribe, wav)) or ""
+            self._step_end("transcribe", stt, speculative=False)
+            return text
         finally:
             early.cleanup()
             discard(wav)
 
     # ---------- speaking ----------
     async def speak(self, lease, text, delivery=None):
+        voice = self._step("voice")
         wav = await asyncio.to_thread(self.speech.synth, text, delivery)
+        self._step_end("voice", voice, clips=1)
         await self.states.set("speaking")         # audio is ready — the device speaks NOW
         try:
             await self.play(lease, wav)
@@ -365,6 +413,7 @@ class TurnRunner:
         if head is not None and not head.matches(head_text):
             head.abandon()
             head = None
+        voice = self._step("voice")
         tail_task = asyncio.create_task(
             asyncio.to_thread(self.speech.synth, tail, delivery, "_1"))
         head_wav = None
@@ -373,6 +422,10 @@ class TurnRunner:
                 head_wav = await head.wav()
             except Exception as e:
                 self._debug("[TTS] early head failed (%s); synthesising normally" % e)
+        # `early` says whether the first clip's audio was already in flight when the reply
+        # finished generating — a hit means time-to-first-word was one short wait instead of a
+        # whole synthesis, and it's the other half of the latency work nobody could see.
+        self._step_end("voice", voice, clips=2, early=head_wav is not None)
         if head_wav is None:
             head_wav = await asyncio.to_thread(self.speech.synth, head_text, delivery, "_0")
         await self.states.set("speaking")
@@ -401,6 +454,7 @@ class TurnRunner:
         silencing a timer can't stop unrelated music.
         """
         levels = await asyncio.to_thread(wav_levels, wav, fps, punch)
+        step = self._step("speak")
         with lease.streaming():
             play_task = asyncio.create_task(
                 asyncio.to_thread(self.board.play_wav, wav, lambda: lease.stopped))
@@ -415,6 +469,8 @@ class TurnRunner:
                 await play_task
             except Exception as e:
                 await self.bus.emit("error", msg="play: %s" % e)
+            # `cut` marks a barge-in or hang-up: the clip stopped short rather than finishing.
+            self._step_end("speak", step, cut=lease.stopped)
 
     # ---------- the speak_text tool's queued clip ----------
     def queue_speech(self, path):

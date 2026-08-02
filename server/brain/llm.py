@@ -90,10 +90,14 @@ class Brain:
     """
 
     def __init__(self, client, tools, states, model, max_tokens, tool_rounds,
-                 system, default_delivery, tz, city, max_turns=20, debug=None, memory=None):
+                 system, default_delivery, tz, city, max_turns=20, debug=None, memory=None,
+                 activity=None):
         self.client = client
         self.tools = tools
         self.states = states
+        # The dashboard's narrator. Optional and inert by default (see server/pipeline.py), so
+        # a Brain built in a test reports to nobody.
+        self.activity = activity
         self.model = model
         self.max_tokens = max_tokens
         self.tool_rounds = tool_rounds
@@ -170,12 +174,16 @@ class Brain:
         messages = self.history + [{"role": "user", "content": text}]
         said = ""                    # the newest thing the model has actually said, any round
         using_tools = False          # ring goes orange while a tool / web search runs
+        think = self._step("think")
+        tools_step = None            # opened the first round a tool appears, closed at the end
+        round_no = -1                # so the step below can report 0 rounds for tool_rounds=0
         try:
             for round_no in range(self.tool_rounds):     # bounded: never loop forever
                 response = self._ask(messages, on_sentence, on_delta)
                 self._debug("[CLAUDE] round %d stop=%s" % (round_no, response.stop_reason))
                 if response.stop_reason in ("pause_turn", "tool_use") and not using_tools:
                     using_tools = True
+                    tools_step = self._step("tools")
                     self.states.set_threadsafe("tool")
                 # Every round's text is kept, not just the last one's. The model routinely puts
                 # its whole spoken reply in the SAME message as a tool call — end_call is the
@@ -199,16 +207,43 @@ class Brain:
             # actually speak instead of hanging on SDK retries, and don't persist the dead
             # turn to memory.
             self._debug("[CLAUDE] api error: %r" % e)
+            self._step_end("think", think, rounds=0, offline=True)
             return OFFLINE_REPLY, OFFLINE_DELIVERY
         finally:
             if using_tools:
+                self._step_end("tools", tools_step)
                 self.states.set_threadsafe("thinking")   # back to amber after tools
         # The apology is the true last resort: the model said nothing at all this turn, in any
         # round. Anything it did say — even a "let me check that" left stranded by a tool round
         # that never produced a follow-up — is closer to an answer than an apology is.
         reply = said or FALLBACK_REPLY
+        self._step_end("think", think, rounds=round_no + 1, tools=using_tools)
         self._remember(text, reply)
         return reply, delivery
+
+    # ---------- narration ----------
+    def _step(self, name):
+        """Open a pipeline step, or None when nothing is listening."""
+        return None if self.activity is None else self.activity.step_start(name)
+
+    def _step_end(self, name, token, **meta):
+        if self.activity is not None and token is not None:
+            self.activity.step_end(name, token, **meta)
+
+    def _tool_decided(self, block):
+        """Report a tool call the moment the model starts writing it.
+
+        This is a full round-trip earlier than the handler running, and for ``web_search`` it
+        is the *only* local signal there is — that tool executes on Anthropic's side and never
+        reaches the dispatcher, so without this the one tool most likely to take five seconds
+        would be the one tool the dashboard couldn't show.
+        """
+        if self.activity is None:
+            return
+        name = getattr(block, "name", None)
+        if name:
+            self.activity.tool_decided(getattr(block, "id", None) or name, name,
+                                       self.tools.family_of(name))
 
     def _ask(self, messages, on_sentence=None, on_delta=None):
         started = time.time()
@@ -240,7 +275,14 @@ class Brain:
             for event in stream:
                 kind = getattr(event, "type", None)
                 if kind == "content_block_start":
-                    if getattr(event.content_block, "type", None) == "tool_use" and watcher:
+                    block_type = getattr(event.content_block, "type", None)
+                    # "tool_use" is ours to run; "server_tool_use" is web_search, running on
+                    # Anthropic's side. Both are worth drawing; only the first stops the
+                    # first-sentence watcher, because only the first means the text so far
+                    # was preamble to a call we're about to make.
+                    if block_type in ("tool_use", "server_tool_use"):
+                        self._tool_decided(event.content_block)
+                    if block_type == "tool_use" and watcher:
                         watcher.disable()
                 elif kind == "content_block_delta":
                     delta = getattr(event.delta, "text", None)
@@ -256,8 +298,12 @@ class Brain:
         """Execute every client tool the model asked for; return the messages to append."""
         calls = [b for b in response.content if b.type == "tool_use"]
         started = time.time()
+        # The block id is threaded through so the dashboard can pair this execution with the
+        # "Claude is writing a call to X" event it already drew off the stream — otherwise two
+        # calls to the same tool in one round would be indistinguishable.
         results = [{"type": "tool_result", "tool_use_id": b.id,
-                    "content": self.tools.dispatch(b.name, b.input or {})} for b in calls]
+                    "content": self.tools.dispatch(b.name, b.input or {}, call_id=b.id)}
+                   for b in calls]
         self._debug("[CLAUDE]   tools=%s exec=%.1fs"
                     % ([b.name for b in calls], time.time() - started))
         return [{"role": "assistant", "content": response.content},

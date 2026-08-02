@@ -11,6 +11,7 @@ from pathlib import Path
 
 from starlette.testclient import TestClient
 
+from server import pipeline
 from server import session as sess
 from server import states
 from server.api import voice as voice_api
@@ -49,6 +50,26 @@ class Pages(ApiBase):
         r = self.client.get("/api/states")
         self.assertEqual(r.status_code, 200)
         self.assertEqual(r.json(), states.contract())
+
+    def test_the_activity_contract_is_injected_too(self):
+        """Both contracts ride on the page: what she feels, and what she's doing."""
+        r = self.client.get("/")
+        blob = r.text.split("window.__ACTIVITY__=", 1)[1].split(";</script>", 1)[0]
+        self.assertEqual(json.loads(blob), pipeline.contract())
+
+    def test_activity_endpoint_matches_the_contract(self):
+        r = self.client.get("/api/activity")
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.json(), pipeline.contract())
+
+    def test_assets_are_served_without_a_cache_licence(self):
+        """Without an explicit directive the browser applies *heuristic* caching (~10% of the
+        file's age) and serves a stale module without contacting the server — which silently
+        breaks the one promise this dashboard makes about itself: edit a file, refresh, see it.
+        """
+        r = self.client.get("/assets/main.js")
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.headers.get("cache-control"), "no-store")
 
 
 class BoardTelemetry(ApiBase):

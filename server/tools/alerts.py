@@ -29,6 +29,8 @@ class SchedulerTool(Tool):
     """Base for the tools that own an alert. ``tz`` is the home timezone, which is what
     turns "7:30" into a delay from now."""
 
+    family = "alerts"
+
     #: Said only when the board's own alarm is genuinely covering this one, so it stays a fact
     #: rather than a flourish. See :meth:`covered_by_device`.
     ON_DEVICE = " It'll ring on the device even if this computer sleeps."
@@ -64,6 +66,17 @@ class SetTimerTool(SchedulerTool):
          "seconds": {"type": "integer"},
          "label": {"type": "string", "description": "Optional name, e.g. 'pasta'."}})
 
+    def preview(self, inp):
+        secs = (clamp_int(inp.get("seconds"), 0, DAY_SECS, 0)
+                + clamp_int(inp.get("minutes"), 0, DAY_MINS, 0) * 60)
+        label = (inp.get("label") or "").strip()
+        if not secs:
+            return "Setting a timer"
+        # "a 10 minutes timer" is what the naive form produces — spoken_duration already
+        # returns a phrase ("one hour and five minutes"), so it has to trail, not modify.
+        return "Setting the %s timer for %s" % (label, spoken_duration(secs)) if label \
+            else "Setting a timer for %s" % spoken_duration(secs)
+
     def run(self, inp):
         secs = (clamp_int(inp.get("seconds"), 0, DAY_SECS, 0)
                 + clamp_int(inp.get("minutes"), 0, DAY_MINS, 0) * 60)
@@ -84,6 +97,12 @@ class SetAlarmTool(SchedulerTool):
         {"at": {"type": "string", "description": "Time like '07:30' or '6:45 pm'."},
          "label": {"type": "string"}},
         required=["at"])
+
+    def preview(self, inp):
+        at = (inp.get("at") or "").strip()
+        label = (inp.get("label") or "").strip()
+        return " — ".join(p for p in ("Setting an alarm for %s" % at if at
+                                      else "Setting an alarm", label) if p)
 
     def run(self, inp):
         at = inp.get("at")
@@ -108,6 +127,10 @@ class SetReminderTool(SchedulerTool):
          "in_minutes": {"type": "integer"},
          "at": {"type": "string", "description": "Time like '18:00'."}},
         required=["text"])
+
+    def preview(self, inp):
+        text = (inp.get("text") or "").strip()
+        return "Setting a reminder: %s" % text if text else "Setting a reminder"
 
     def run(self, inp):
         text = (inp.get("text") or "").strip()
@@ -137,6 +160,9 @@ class ListAlertsTool(SchedulerTool):
     schema = tool_schema("list_alerts",
                          "List the pending timers, alarms, and reminders.")
 
+    def preview(self, inp):
+        return "Checking what's pending"
+
     def run(self, inp):
         if not self.scheduler.pending:
             return "You have no timers, alarms, or reminders set."
@@ -157,6 +183,11 @@ class CancelAlertTool(SchedulerTool):
         {"which": {"type": "string"}}, required=["which"])
 
     EVERYTHING = ("all", "everything", "")
+
+    def preview(self, inp):
+        which = str(inp.get("which") or "").strip().lower()
+        return "Cancelling everything" if which in self.EVERYTHING \
+            else "Cancelling “%s”" % which
 
     def run(self, inp):
         which = str(inp.get("which") or "").strip().lower()

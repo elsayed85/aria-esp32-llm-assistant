@@ -13,7 +13,7 @@ can build its own assistant. (For the file layout, see the tree in the
 
 | Object (in `aria.py` order) | Owns |
 |---|---|
-| `bus` · `states` | the WebSocket fan-out · the one UI state contract |
+| `bus` · `states` · `activity` | the WebSocket fan-out · what she FEELS (state contract) · what she's DOING (tool families + pipeline steps) |
 | `floor` · `listen_gate` | who owns the half-duplex device · "stop listening" |
 | `board` · `recorder` · `presence` | one TCP connection · the mic · adopted?/reachable? |
 | `stt` · `speech` · `library` | Whisper · OpenAI TTS · the music on disk |
@@ -94,6 +94,29 @@ returning an honest sentence for an unknown name, an unavailable tool (missing o
 handler that raises. Override `available()` for an optional dependency. The keyless data sources
 behind the info tools are in `server/tools/sources/`. **Restart the server** after any change.
 
+## What she's doing (`server/pipeline.py`)
+The second UI contract, and the answer to "the dashboard shows the mood but not the reason".
+`states.py` has twelve states and deliberately says nothing about *why*; every one of the
+twenty-five tools used to collapse into the same orange `tool`. `pipeline.py` declares the tool
+**families** (shape + colour + fallback verb) and the pipeline **steps**, and `Activity` narrates
+a turn onto the bus as it happens — `turn`, `step` and `tool` events, all transient (unlike
+`state` there is nothing to replay: a turn either is or isn't in flight when a browser arrives).
+
+- **One tool = one class** extends to how it shows: a tool declares its own `family` and its own
+  `preview(inp)`, a whole phrase ("Checking the weather in Cairo") the dashboard prints verbatim.
+- **Instrumented at the choke points, not per tool.** `ToolRegistry.dispatch` is the single
+  function all twenty-five pass through, so all of them are visible without touching a handler —
+  and a tool added later is visible the day it ships. `Brain._ask_streaming` adds the earlier
+  "Claude is *writing* a call to X" beat off `content_block_start`, which is also the only local
+  signal for `web_search` (it runs on Anthropic's side and never reaches the dispatcher).
+- **Three beats per call** — `decided` → `running` → `done` — so several tools asked for in one
+  round appear together and then light up one at a time, which is what actually happens.
+- **Bounds and holes on purpose.** Phrases are cut to `PREVIEW_CHARS` in `Activity`, not in each
+  tool. The memory tools set `shows_detail = False`: the call is drawn, its *result* is withheld,
+  because a `recall` answer is facts from past conversations rather than what was just said.
+- **Lint:** `tests/test_activity.py` fails if a tool declares a family the dashboard can't draw,
+  if a family nothing claims, or if any preview can put an unbounded string on the wire.
+
 ## Ring/feedback the server drives
 The state machine is one contract (`server/states.py`) shared by server, browser, and firmware
 (see below); the server drives it and forwards board-visible states to the device ring.
@@ -138,8 +161,8 @@ One router per area (`server/api/<file>.py`), which is also how to find a route:
 
 | Router | Method · path | Use |
 |---|---|---|
-| `pages` | `GET /` · `GET /api/states` | the dashboard UI (state contract injected as `window.__STATES__`) · that contract as JSON |
-| `ws` | `WS /ws` | live events (state, level, you, reply, info, error, mood, status, rtc, alerts, nowplaying); a new connection is replayed the current truth |
+| `pages` | `GET /` · `GET /api/states` · `GET /api/activity` | the dashboard UI (both contracts injected, as `window.__STATES__` and `window.__ACTIVITY__`) · each contract as JSON |
+| `ws` | `WS /ws` | live events (state, level, you, reply, info, error, mood, status, rtc, alerts, nowplaying, plus the transient turn/step/tool trio); a new connection is replayed the current truth |
 | `voice` | `POST /api/ask` `{text}` | one text turn (LLM + speak) — handy for testing without the mic |
 | | `POST /api/say` `{text}` | speak a line verbatim, no LLM |
 | | `POST /api/converse` · `/api/stop_listening` | one voice turn · end the current listen early |
@@ -167,6 +190,9 @@ track — and a stop stays scoped to that one activity.
 - **Press-to-talk capture** — `server/device/recorder.py` + `server/device/vad.py`; transcription,
   normalization and the silence filter — `server/audio/stt.py`
 - **The UI state contract** (server + browser + generated firmware fragment) — `server/states.py`
+- **The provenance contract** (tool families, pipeline steps, turn narration) — `server/pipeline.py`;
+  the browser side is `web/assets/activity.js` (model) and `web/assets/satellites.js` (the orbiting
+  shapes). `/?preview&tools=music,info,device!` replays a turn's worth of it with no device
 - **Serialized TCP to the board** — `server/device/client.py` (one lock; `command`, `probe`,
   `play_wav`, `stream_pcm`, `session`); the target comes from `config/device.yaml`
 - **Config / secrets** — `config/*.yaml`, `prompts/system.txt`, `firmware/wifi_config.py` (board

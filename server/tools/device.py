@@ -42,6 +42,8 @@ DEFAULT_VOLUME = 70
 class BoardTool(Tool):
     """Base for the tools that send one command to the board and report the outcome."""
 
+    family = "device"
+
     def __init__(self, presence):
         self.presence = presence
 
@@ -72,6 +74,12 @@ class SetLightTool(BoardTool):
     def __init__(self, presence, bus):
         super().__init__(presence)
         self.bus = bus          # published from the worker thread, hence emit_threadsafe
+
+    def preview(self, inp):
+        color = (inp.get("color") or "").strip().lower()
+        level = inp.get("brightness")
+        return "Setting the ring to %s%s" % (color or "a new colour",
+                                             "" if level is None else " at %s%%" % level)
 
     def run(self, inp):
         color = (inp.get("color") or "").strip().lower()
@@ -123,6 +131,10 @@ class SetPixelsTool(BoardTool):
         super().__init__(presence)
         self.bus = bus
 
+    def preview(self, inp):
+        names = [str(c).strip().lower() for c in (inp.get("colors") or []) if str(c).strip()]
+        return "Painting the ring %s" % ", ".join(names) if names else "Clearing the ring"
+
     def run(self, inp):
         names = [str(c).strip().lower() for c in (inp.get("colors") or [])]
         if not names:
@@ -155,6 +167,10 @@ class SetBrightnessTool(BoardTool):
         "Set the device's LED ring brightness, 0 (off) to 100 (full).",
         {"level": {"type": "integer"}}, required=["level"])
 
+    def preview(self, inp):
+        return "Setting brightness to %d%%" % clamp_int(inp.get("level"), 0, 100,
+                                                        DEFAULT_BRIGHTNESS)
+
     def run(self, inp):
         lvl = clamp_int(inp.get("level"), 0, 100, DEFAULT_BRIGHTNESS)
         return self.report(self.command("BRIGHT %d" % lvl),
@@ -166,6 +182,10 @@ class SetVolumeTool(BoardTool):
     schema = tool_schema(
         "set_volume", "Set the device's speaker volume, 0 to 100.",
         {"level": {"type": "integer"}}, required=["level"])
+
+    def preview(self, inp):
+        return "Setting the volume to %d%%" % clamp_int(inp.get("level"), 0, 100,
+                                                        DEFAULT_VOLUME)
 
     def run(self, inp):
         lvl = clamp_int(inp.get("level"), 0, 100, DEFAULT_VOLUME)
@@ -187,6 +207,9 @@ class ChimeTool(BoardTool):
                  "alert": [(1200, 120), (1200, 140)],
                  "alarm": [(988, 200), (1319, 200), (988, 260)]}
     DEFAULT = "ding"
+
+    def preview(self, inp):
+        return "Playing the %s chime" % (inp.get("style") or self.DEFAULT).lower()
 
     def run(self, inp):
         style = (inp.get("style") or self.DEFAULT).lower()

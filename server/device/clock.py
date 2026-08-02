@@ -97,6 +97,26 @@ class BoardClock:
         return "set"
 
     # ---------- the alarm ----------
+    def mirrorable(self, fire_at, now=None):
+        """Is this alert far enough out — and near enough in — for the RTC to hold it?"""
+        now = now if now is not None else time.time()
+        return fire_at is not None and MIN_LEAD <= fire_at - now <= MAX_LEAD
+
+    def pick(self, pending, now=None):
+        """The soonest alert worth mirroring out of ``pending`` (sorted), or None.
+
+        Deliberately not "the soonest alert". Handing that over blindly meant a 30-second timer
+        *displaced* the mirror of a reminder three hours out: the timer is declined below, the
+        decline clears the alarm, and the one alert that genuinely needed a backstop lost it
+        until the timer fired. The imminent one is the one that least needs the board — the
+        server is right here and about to ring it.
+        """
+        now = now if now is not None else time.time()
+        for a in pending:
+            if self.mirrorable(a["fire_at"], now):
+                return a["fire_at"]
+        return None
+
     def mirror(self, fire_at, now=None):
         """Arm the board's alarm for the epoch ``fire_at``. Returns True if it was armed.
 
@@ -104,7 +124,7 @@ class BoardClock:
         can hand over "the next alert, whatever it is" without filtering first.
         """
         now = now if now is not None else time.time()
-        if fire_at is None or not (MIN_LEAD <= fire_at - now <= MAX_LEAD):
+        if not self.mirrorable(fire_at, now):
             self.clear()
             return False
         if self.mirrored == fire_at:

@@ -19,7 +19,13 @@ NO_DOWNLOADS = ("Downloading isn't set up on this device — I can only play son
                 "in the library.")
 
 
-class SearchMusicLibraryTool(Tool):
+class MusicTool(Tool):
+    """Base for the five music tools — they differ in collaborators, not in how they show."""
+
+    family = "music"
+
+
+class SearchMusicLibraryTool(MusicTool):
     name = "search_music_library"
     schema = tool_schema(
         "search_music_library",
@@ -36,6 +42,11 @@ class SearchMusicLibraryTool(Tool):
     def __init__(self, library):
         self.library = library
 
+    def preview(self, inp):
+        query = (inp.get("query") or "").strip()
+        return "Searching your music for “%s”" % query if query \
+            else "Looking through your music"
+
     def run(self, inp):
         if self.library.is_empty():
             return NO_MUSIC
@@ -46,7 +57,7 @@ class SearchMusicLibraryTool(Tool):
         return "Found %d song(s): %s." % (len(hits), ", ".join(hits))
 
 
-class PlayMusicTool(Tool):
+class PlayMusicTool(MusicTool):
     name = "play_music"
     schema = tool_schema(
         "play_music",
@@ -63,6 +74,10 @@ class PlayMusicTool(Tool):
         self.player = player
         self.presence = presence
 
+    def preview(self, inp):
+        track = (inp.get("track") or "").strip()
+        return "Queueing %s" % track if track else "Picking something to play"
+
     def run(self, inp):
         if not self.presence.available:
             return NO_DEVICE
@@ -77,7 +92,7 @@ class PlayMusicTool(Tool):
         return "Playing %s now." % track.name
 
 
-class PlayPlaylistTool(Tool):
+class PlayPlaylistTool(MusicTool):
     name = "play_playlist"
     schema = tool_schema(
         "play_playlist",
@@ -97,6 +112,10 @@ class PlayPlaylistTool(Tool):
         self.player = player
         self.presence = presence
 
+    def preview(self, inp):
+        what = (inp.get("filter") or "").strip() or "everything"
+        return "Queueing %s%s" % (what, " on shuffle" if inp.get("shuffle") else "")
+
     def run(self, inp):
         if not self.presence.available:
             return NO_DEVICE
@@ -111,7 +130,7 @@ class PlayPlaylistTool(Tool):
                                                     " on shuffle" if shuffle else "")
 
 
-class MusicControlTool(Tool):
+class MusicControlTool(MusicTool):
     name = "music_control"
     schema = tool_schema(
         "music_control",
@@ -131,12 +150,21 @@ class MusicControlTool(Tool):
     def __init__(self, player):
         self.player = player
 
+    #: the transport actions, said the way a person would
+    PHRASES = {"next": "Skipping to the next track", "previous": "Going back a track",
+               "pause": "Pausing the music", "resume": "Resuming the music",
+               "stop": "Stopping the music", "shuffle": "Toggling shuffle",
+               "repeat": "Toggling continuous play"}
+
+    def preview(self, inp):
+        return self.PHRASES.get((inp.get("action") or "").strip(), "Controlling the music")
+
     def run(self, inp):
         action = inp.get("action", "")
         return self.player.signal(self.ALIASES.get(action, action))
 
 
-class AddToLibraryTool(Tool):
+class AddToLibraryTool(MusicTool):
     name = "add_to_library"
     schema = tool_schema(
         "add_to_library",
@@ -153,6 +181,12 @@ class AddToLibraryTool(Tool):
 
     def __init__(self, library):
         self.library = library
+
+    def preview(self, inp):
+        # This is the one music tool that takes tens of seconds, so the caption saying what
+        # it's fetching is the difference between "downloading X" and an orb that just sits.
+        query = (inp.get("query") or "").strip()
+        return "Downloading %s" % query if query else "Downloading a song"
 
     def available(self):
         """Needs yt-dlp. Without it the tool isn't offered, so Claude doesn't promise a
@@ -182,6 +216,6 @@ def music_tools(library, player, presence):
             AddToLibraryTool(library)]
 
 
-__all__ = ["SearchMusicLibraryTool", "PlayMusicTool", "PlayPlaylistTool",
+__all__ = ["MusicTool", "SearchMusicLibraryTool", "PlayMusicTool", "PlayPlaylistTool",
            "MusicControlTool", "AddToLibraryTool", "music_tools",
            "NO_MUSIC", "NO_DOWNLOADS"]

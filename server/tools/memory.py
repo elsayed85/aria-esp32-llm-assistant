@@ -15,7 +15,17 @@ NOTHING = "You have no saved memories yet."
 
 
 class MemoryTool(Tool):
-    """Base for the three tools sharing the store."""
+    """Base for the three tools sharing the store.
+
+    ``shows_detail = False`` is the one deliberate hole in the dashboard's tool timeline. The
+    *call* is drawn like any other — you see that Aria went to her memory and how long it
+    took — but the answer is withheld, because a ``recall`` result is a list of facts saved in
+    past conversations, and putting those on a screen in the room is a different act from
+    replaying what was just said out loud.
+    """
+
+    family = "memory"
+    shows_detail = False
 
     def __init__(self, memory):
         self.memory = memory
@@ -34,6 +44,12 @@ class RememberTool(MemoryTool):
         {"fact": {"type": "string",
                   "description": "One short standalone fact, e.g. 'prefers tea over coffee'."}},
         required=["fact"])
+
+    def preview(self, inp):
+        # The fact itself is fair game: the user just said it out loud, and it's already in
+        # the transcript drawer. It's the *recall* results that aren't (see MemoryTool).
+        fact = (inp.get("fact") or "").strip()
+        return "Saving: %s" % fact if fact else "Saving something new"
 
     def run(self, inp):
         item = self.memory.add(inp.get("fact"))
@@ -54,6 +70,11 @@ class RecallTool(MemoryTool):
 
     #: enough to answer the question without flooding the context
     MAX = 20
+
+    def preview(self, inp):
+        about = (inp.get("about") or "").strip()
+        return "Looking up what I know about %s" % about if about \
+            else "Looking through what I know"
 
     def run(self, inp):
         hits = self.memory.search(inp.get("about"))
@@ -76,6 +97,11 @@ class ForgetTool(MemoryTool):
         {"which": {"type": "string"}}, required=["which"])
 
     EVERYTHING = ("all", "everything")
+
+    def preview(self, inp):
+        which = str(inp.get("which") or "").strip().lower()
+        return "Forgetting everything I've saved" if which in self.EVERYTHING \
+            else "Forgetting “%s”" % which
 
     def run(self, inp):
         which = str(inp.get("which") or "").strip().lower()

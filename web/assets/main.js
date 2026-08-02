@@ -6,7 +6,16 @@
    scope is not. So the handler surface the markup depends on is listed explicitly in one place
    rather than every function being an implicit global, which is what app.js used to be. */
 import { bindAlerts } from "./alerts.js";
+import {
+  applyStep,
+  applyTool,
+  applyTurn,
+  bindTimeline,
+  renderTimeline,
+  toggleTimeline,
+} from "./activity.js";
 import { clearMem } from "./chat.js";
+import { FAMILIES } from "./contract.js";
 import {
   bindChrome,
   closeDrawers,
@@ -81,6 +90,7 @@ function expose() {
     renderLib,
     playAll,
     toggleMin,
+    toggleTimeline,
   });
 }
 
@@ -89,8 +99,40 @@ function expose() {
      /?state=speaking              pin an emotion (any contract state)
      /?state=listening&lvl=0.6     …with a fake audio level, to see it react
      /?you=hello&say=hi+there      the live subtitle, your line then the reply
-     /?np&dock=left&min=1&lib      the player card, docked / minimised / library open  */
+     /?np&dock=left&min=1&lib      the player card, docked / minimised / library open
+     /?tools=music,info,memory     fake tool calls: satellites, caption and timeline
+     /?tools=device!               trailing ! fails the call, to see the red exit  */
 const PREVIEW_STATE = /(?:state=|[?&]s=)([a-z]+)/;
+
+/** Replay a plausible turn's worth of activity events, so the tool layer can be worked on
+    without a board, an API key, or the patience to say "what's the weather" forty times.
+    Goes through the same applyTurn/applyTool/applyStep the WebSocket uses — nothing here is
+    a second code path that could drift from the real one. */
+function previewTools(spec) {
+  const wanted = spec.split(",").filter(Boolean);
+  applyTurn({ id: 1, phase: "start", trigger: "orb" });
+  wanted.forEach((raw, i) => {
+    const fails = raw.endsWith("!");
+    const family = (fails ? raw.slice(0, -1) : raw).trim();
+    const id = "preview-" + i;
+    const label = ((FAMILIES[family] || {}).verb || "Working on it") + " (preview)";
+    applyTool({ id, name: family + "_tool", family, phase: "decided" });
+    setTimeout(() => applyTool({ id, name: family + "_tool", family, phase: "running", label }),
+               500 + i * 700);
+    setTimeout(() => {
+      applyTool({ id, name: family + "_tool", family, phase: "done",
+                  ok: !fails, ms: 400 + i * 350, detail: fails ? "it failed" : "done" });
+      if (i === wanted.length - 1) {
+        // Close the turn with a believable spread of stages, so the timeline has a row.
+        [["listen", 1400], ["transcribe", 120], ["think", 2100], ["tools", 900],
+         ["voice", 780], ["speak", 3200]].forEach(([name, ms]) =>
+          applyStep({ turn: 1, name, at: "end", ms,
+                      speculative: name === "transcribe" || undefined }));
+        applyTurn({ id: 1, phase: "end" });
+      }
+    }, 2200 + i * 700);
+  });
+}
 
 function applyPreview() {
   const q = (location.search || "") + (location.hash || "");
@@ -107,6 +149,9 @@ function applyPreview() {
     const val = parseFloat(lvl[1]);
     setInterval(() => setLevel(val), 60);
   }
+
+  const tools = /[?&]tools=([a-z,!]+)/.exec(q);
+  if (tools) previewTools(tools[1]);
 
   const you = /[?&]you=([^&]+)/.exec(q);
   if (you) flashSpeech(decodeURIComponent(you[1].replace(/\+/g, " ")), "you");
@@ -158,6 +203,8 @@ bindOrb();
 bindPlayer();
 bindAlerts();
 setState("idle");
+bindTimeline();         // drag by the header, click a turn for its numbers
+renderTimeline();       // the empty-state line, so the panel isn't a blank box on first load
 initViz();
 connectWS();
 

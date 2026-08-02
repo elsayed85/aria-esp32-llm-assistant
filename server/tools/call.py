@@ -21,6 +21,11 @@ class EndCallTool(Tool):
         "reply a short, natural sign-off; the device plays it and then hangs up. Only works "
         "during an active call; harmless otherwise.")
 
+    family = "call"
+
+    def preview(self, inp):
+        return "Wrapping up the call"
+
     def __init__(self, call):
         self.call = call
 

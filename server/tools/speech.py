@@ -38,7 +38,14 @@ class SpeakTextTool(Tool):
                                   "clear'."}},
         required=["text"])
 
+    family = "speech"
     offline_msg = NO_VOICE
+
+    def preview(self, inp):
+        # The words themselves — this tool exists to say something in another language, and
+        # seeing the phrase written while it's synthesised is half the point of the feature.
+        text = (inp.get("text") or "").strip()
+        return "Voicing “%s”" % text if text else "Preparing a voice clip"
 
     def __init__(self, tts, presence, floor, player, turns, convert=to_board_wav):
         self.tts = tts              # server.gemini_tts, or None if it wouldn't import

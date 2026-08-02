@@ -19,6 +19,8 @@ import asyncio
 import json
 import time
 
+from server.device.clock import MIN_LEAD
+
 FIRST_DELAY = 1.0           # let the app finish starting before the first board round-trip
 POLL_WAIT = 0.4             # how long a poll waits for its turn on the wire before skipping
 POLL_TIMEOUT = 2.0          # and how long it waits for the answer: there's another poll in a
@@ -113,9 +115,12 @@ class StatusPoller:
                                     data="the device alarm rang while the server was down")
         if self.scheduler is not None:
             pending = self.scheduler.sorted_pending()
-            nxt = pending[0]["fire_at"] if pending else None
-            await asyncio.to_thread(self.clock.mirror, nxt)
-            await self.show_countdown(nxt)
+            # Two different "next"s, and conflating them cost the backstop: the alarm takes the
+            # soonest alert the RTC can actually hold, while the countdown ring takes the soonest
+            # alert full stop — a 90-second timer is too short to mirror and is exactly the one
+            # the ring should be counting down.
+            await asyncio.to_thread(self.clock.mirror, self.clock.pick(pending))
+            await self.show_countdown(pending[0]["fire_at"] if pending else None)
 
     async def show_countdown(self, fire_at):
         """Tell the board how long the soonest timer has left, so it can show the arc itself.
@@ -138,6 +143,33 @@ class StatusPoller:
                                     timeout=POLL_TIMEOUT, tries=POLL_TRIES, wait=POLL_WAIT)
         except Exception:
             self._countdown = None        # unknown board state: re-send next cycle
+
+    def alarm_note(self):
+        """Why the board's alarm reads the way it does — the missing half of "none".
+
+        The tile shows what the RTC has armed, and an empty one is a perfectly normal answer:
+        the clock matches to the *minute*, so anything sooner than MIN_LEAD is left to the
+        server, which is awake and about to ring it anyway. On screen, with no reason given,
+        that is indistinguishable from a broken feature — which is how it read the first time
+        a short timer worked perfectly and the tile never moved off "none".
+
+        Returns the label of the alert being backed up, a reason there is none, or None when
+        there is nothing to explain.
+        """
+        if self.clock is None or self.scheduler is None:
+            return None
+        pending = self.scheduler.sorted_pending()
+        armed = self.clock.mirrored
+        if armed is not None:
+            match = [a for a in pending if a["fire_at"] == armed]
+            return ("backing up: %s" % match[0]["label"]) if match else None
+        if not pending:
+            return None                    # nothing to back up; the default footer is honest
+        if self.clock.mirrorable(pending[0]["fire_at"]):
+            return None                    # mirrorable and about to be armed — say nothing yet
+        soon = pending[0]["fire_at"] - time.time() < MIN_LEAD
+        return ("under %d min away — too soon to arm, the server has it" % (MIN_LEAD // 60)
+                if soon else "too far out for the on-board alarm")
 
     def idle(self):
         """Is the board free to answer? Anything else owning it means don't ask."""
@@ -179,6 +211,7 @@ class StatusPoller:
         # when NOT in a call, so it's always False here — it clears a lingering call UI,
         # it never toggles one mid-call.
         data["call"] = self.call.active
+        data["alarm_why"] = self.alarm_note()
         self.last_status = data
         await self.bus.emit("status", **data)
         return data

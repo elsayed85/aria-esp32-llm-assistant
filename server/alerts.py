@@ -118,8 +118,7 @@ class AlertScheduler:
 
     async def _mirror(self):
         pending = self.sorted_pending()
-        await asyncio.to_thread(self.clock.mirror,
-                                pending[0]["fire_at"] if pending else None)
+        await asyncio.to_thread(self.clock.mirror, self.clock.pick(pending))
 
     @property
     def any_ringing(self):

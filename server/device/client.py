@@ -156,27 +156,38 @@ class BoardClient:
             self._lock.release()
         return data.decode(errors="replace").strip()
 
-    def probe(self, timeout=PROBE_TIMEOUT, tries=PROBE_TRIES):
+    def probe(self, timeout=PROBE_TIMEOUT, tries=PROBE_TRIES, wait=LOCK_WAIT):
         """Is the board reachable? Retries once, because a board on a WiFi extender can
         miss the first TCP connect (ARP warmup) and look falsely offline.
 
         Takes the same lock as everything else: this used to open its own socket outside
         the lock, so a device listing could collide with a live transaction and make an
         unrelated command time out on a device that only accepts one connection.
+
+        A wire it can't get answers **True** without touching the board, and the wait for it is
+        bounded like every other caller's. Something already mid-transaction is the strongest
+        evidence of reachability there is — whereas blocking on the lock unbounded, which is
+        what this did, meant a probe issued during a 15-second recording waited out the whole
+        recording and then reported the board *offline*. That is a listening turn making the
+        picker say "Device offline", and a page refreshed mid-turn dropping back to it.
         """
         for attempt in range(tries):
-            try:
-                with self._lock:
-                    s = self._connect(timeout=timeout)
-                    try:
-                        s.sendall(b"STATUS\n")
-                        s.recv(64)
-                    finally:
-                        s.close()
+            if not self._lock.acquire(timeout=wait):
                 return True
+            try:
+                s = self._connect(timeout=timeout)
+                try:
+                    s.sendall(b"STATUS\n")
+                    s.recv(64)
+                    return True
+                finally:
+                    s.close()
             except Exception:
-                if attempt + 1 < tries:
-                    time.sleep(0.2)
+                pass
+            finally:
+                self._lock.release()
+            if attempt + 1 < tries:
+                time.sleep(RETRY_PAUSE)     # let the board finish closing the last socket
         return False
 
     # ---- playback ----

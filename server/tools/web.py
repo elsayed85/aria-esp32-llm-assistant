@@ -16,6 +16,7 @@ class WebSearchTool(ServerTool):
     """
 
     name = "web_search"
+    family = "web"
 
     def __init__(self, city, region, country, tz, max_uses):
         self.schema = {"type": VERSION,

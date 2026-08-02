@@ -22,7 +22,11 @@ def router(aria):
     api = APIRouter()
 
     def busy(error):
-        return JSONResponse({"ok": False, "busy": True, "error": error}, status_code=503)
+        # `activity` names who has the board (speech/music/alert/upload — server/session.py).
+        # Without it the dashboard could only say "busy" and had to guess a reason, which is
+        # how the I2C tile came to announce "playing music" while Aria was simply replying.
+        return JSONResponse({"ok": False, "busy": True, "activity": floor.activity,
+                             "error": error}, status_code=503)
 
     # Two different "not now"s, and both matter:
     #

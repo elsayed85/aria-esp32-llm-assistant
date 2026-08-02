@@ -89,7 +89,9 @@ iot/
 │   │                       #     vad.py (endpointing) · presence.py (adopted? reachable?)
 │   ├── audio/              #   convert · dsp · scratch (temp files) · stt · tts
 │   ├── music/              #   library.py (scan/search/download) · player.py · tags.py
-│   ├── states.py           #   THE UI state contract (server + browser + firmware)
+│   ├── states.py           #   THE UI state contract: what she FEELS (server+browser+firmware)
+│   ├── pipeline.py         #   THE provenance contract: what she's DOING (tool families,
+│   │                       #     pipeline steps, and the per-turn narration on the bus)
 │   ├── session.py          #   who owns the half-duplex device (floor + leases)
 │   ├── bus.py              #   the WebSocket event bus
 │   ├── alerts.py           #   timers/alarms/reminders (persisted to alerts.json)
@@ -106,8 +108,10 @@ iot/
 ├── web/                    # the ONE dashboard UI (ES modules, no build step)
 │   ├── index.html
 │   └── assets/             #   main.js boots · orb{,2d,3d}.js + motion.js = the living orb
+│                           #   activity.js + satellites.js = what she's DOING (tool shapes,
+│                           #     the reason caption, the turn timeline)
 │                           #   ws · state · chat · telemetry · devices · music · chrome
-│                           #   contract.js mirrors server/states.py · styles.css
+│                           #   contract.js mirrors states.py + pipeline.py · styles.css
 ├── config/                 # server.yaml (models, home, timing) + device.yaml (board ip/port, fs, hold_ms, wifi)
 ├── prompts/system.txt      # the LLM system prompt
 ├── scripts/gen_states.py   # regenerates firmware/states_gen.py from the contract

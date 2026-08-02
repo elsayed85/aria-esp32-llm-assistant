@@ -7,7 +7,7 @@ into module globals and putting them back afterwards.
 
 Read it top to bottom and you have the dependency order:
 
-  bus, states                 what the browser is told, and the one UI state contract
+  bus, states, activity       what the browser is told: the mood contract, and the doing one
   floor, listen_gate          who owns the half-duplex device, and the two stop signals
   board, recorder, presence   the device: one TCP connection, the mic, and its reachability
   clock                       the board's RTC + alarm, so a reminder outlives this process
@@ -43,6 +43,7 @@ from server.memory import MemoryStore, openai_embedder
 from server.music.library import MusicLibrary
 from server.music.player import MusicPlayer
 from server.paths import ROOT
+from server.pipeline import Activity
 from server.session import DeviceFloor, ListenGate
 from server.states import StateMachine
 from server.store import Database
@@ -91,6 +92,10 @@ class Aria:
         # board mirrors, auto-revert, watchdog limits) live in server/states.py — one source
         # of truth shared with the browser (window.__STATES__) and the firmware.
         self.states = StateMachine()
+        # The second UI contract (server/pipeline.py): what she's *doing*, as opposed to how
+        # she feels. Injected into the three objects that know when a step happens — the
+        # brain, the turn runner and the tool registry — so a turn narrates itself.
+        self.activity = Activity(self.bus)
         # `floor` serialises every activity that drives the half-duplex board and makes a
         # stop SCOPED (silencing a timer no longer kills unrelated music); `listen_gate`
         # ends the current listening turn.
@@ -124,16 +129,16 @@ class Aria:
         # call fails rather than taking the assistant down with them.
         self.memory = MemoryStore(self.db, embed=openai_embedder(self.oai))
 
-        self.tools = ToolRegistry(debug=self.debug)
+        self.tools = ToolRegistry(debug=self.debug, activity=self.activity)
         self.brain = Brain(self.claude, self.tools, self.states, models.llm,
                            models.llm_max_tokens, models.tool_rounds, cfg.system_prompt,
                            voice.default_delivery, tz=home.tz, city=home.city,
                            max_turns=models.history_turns, debug=self.debug,
-                           memory=self.memory)
+                           memory=self.memory, activity=self.activity)
         self.turns = TurnRunner(self.brain, self.speech, self.stt, self.recorder, self.board,
                                 self.bus, self.states, self.floor, self.listen_gate,
                                 self.player, ears=ears, in_call=lambda: self.call.active,
-                                debug=self.debug)
+                                debug=self.debug, activity=self.activity)
         self.call = CallSession(self.turns, self.board, self.bus, self.states, self.floor,
                                self.listen_gate, max_empties=timing.call_max_empties,
                                btn_swallow=timing.btn_swallow)

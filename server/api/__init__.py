@@ -25,6 +25,32 @@ from . import alerts, board, calls, devices, music, pages, voice, ws
 ROUTERS = (pages, ws, board, voice, calls, music, devices, alerts)
 
 
+class FreshStatic(StaticFiles):
+    """The dashboard's own JS/CSS, always revalidated.
+
+    ``StaticFiles`` sends ``etag`` and ``last-modified`` but no ``Cache-Control``, and a
+    response with neither a freshness lifetime nor an explicit directive is one the browser
+    gets to guess about. Chrome's guess is heuristic caching — roughly a tenth of the file's
+    age — so an asset last edited an hour ago is served from disk cache for about six minutes
+    *without contacting the server at all*.
+
+    On a CDN that is a feature. Here it is a trap: this dashboard is read from disk per
+    request precisely so that editing ``web/assets/*.js`` and refreshing shows the change, and
+    silent heuristic caching quietly broke that promise for everything except the HTML — you
+    edit a file, reload, and are shown the previous version with no indication why.
+
+    ``no-store`` rather than ``no-cache``: it's a localhost dashboard serving a few tens of KB
+    over loopback, so there is nothing to gain by keeping a copy and one very confusing thing
+    to lose. Revalidation still works — the etag is untouched — this only removes the browser's
+    licence to skip asking.
+    """
+
+    def file_response(self, *args, **kwargs):
+        response = super().file_response(*args, **kwargs)
+        response.headers["cache-control"] = "no-store"
+        return response
+
+
 def create_app(aria):
     """Build the FastAPI app for one :class:`~server.aria.Aria`.
 
@@ -32,9 +58,10 @@ def create_app(aria):
     assistant — same code path as production, no shared state.
     """
     app = FastAPI()
-    # Static dashboard assets (CSS + JS modules). The HTML itself is served by pages.index()
-    # so it can inject the state contract per request.
-    app.mount("/assets", StaticFiles(directory=str(ROOT / "web" / "assets")), name="assets")
+    # Static dashboard assets (CSS + JS modules), served without a cache licence — see
+    # FreshStatic. The HTML itself is served by pages.index() so it can inject the contracts
+    # per request.
+    app.mount("/assets", FreshStatic(directory=str(ROOT / "web" / "assets")), name="assets")
     for module in ROUTERS:
         app.include_router(module.router(aria))
 

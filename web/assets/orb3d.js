@@ -9,6 +9,7 @@
    Everything animated reads from motion.js and ui.js; nothing here decides state. If the
    import or WebGL fails, orb.js falls back to orb2d.js. */
 import { COL, VIS, computeLevel, cursor, moodRGB } from './motion.js';
+import { createSatellites } from './satellites.js';
 import { ui } from './ui.js';
 import { $ } from './util.js';
 
@@ -168,6 +169,10 @@ export async function init3D() {
   world.add(orb, dust, ring, ring2);
   scene.add(world);
 
+  // ---- tool satellites: one labelled solid per live tool call, outside the nebula ----
+  // Needs the camera: each satellite's HTML label is projected to screen space every frame.
+  const satellites = createSatellites(THREE, world, camera);
+
   const composer = new EffectComposer(renderer);
   composer.addPass(new RenderPass(scene, camera));
   const bloom = new UnrealBloomPass(new THREE.Vector2(1, 1), 0.5, 0.5, 0.72);  // 0.72 → only the rim blooms
@@ -189,9 +194,13 @@ export async function init3D() {
   let bounce = 0;                                  // 'happy' impulse (success / new turn)
   window.__orbBounce = () => { bounce = 1; };
 
+  let last = performance.now();
+
   function loop() {
     requestAnimationFrame(loop);
     const now = performance.now(), t = now / 1000;
+    const dt = Math.min(0.1, (now - last) / 1000);   // capped: a backgrounded tab returns
+    last = now;                                      // with a huge delta, and would jump
     const lv = computeLevel(now);
     const v = VIS[ui.state] || VIS.idle;
 
@@ -243,6 +252,9 @@ export async function init3D() {
       rg.rotation.z += rs * (i ? -0.8 : 1);
       rg.rotation.y += rs * 0.4 * (i ? 1 : -1);
     });
+
+    // tool satellites: they read the live call list themselves (activity.js)
+    satellites.update(dt, lv);
 
     // parallax: the whole being leans toward your cursor
     world.rotation.y += (cursor.x * 0.30 - world.rotation.y) * 0.04;

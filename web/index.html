@@ -18,6 +18,9 @@
 <div class="aurora" id="aurora"></div>
 <canvas id="scene"></canvas>
 <canvas id="viz" hidden></canvas>
+<!-- Tool-satellite labels, projected from 3D each frame (web/assets/satellites.js). HTML
+     rather than in-scene text: crisper at this size, and free to style with the rest. -->
+<div id="sats"></div>
 <div class="vign"></div>
 <div id="hit" aria-label="Tap to talk"></div>
 
@@ -34,7 +37,20 @@
 
 <!-- ============ LIVE CAPTIONS (status pill hugs orb · subtitle sits low) ============ -->
 <div class="cap" id="cap"><i class="dot"></i><b>Waking up<span class="dots"></span></b></div>
+<!-- What she's DOING, in plain words: "Checking the weather in Cairo". Written by the tool
+     itself (Tool.preview), so the pill above says the mood and this says the reason. -->
+<div class="doing" id="doing"></div>
 <div class="speech" id="speech"></div>
+
+<!-- ============ TURN TIMELINE (where the seconds actually went) ============ -->
+<!-- Hidden until the first turn finishes: an empty panel on a resting screen is furniture,
+     and there is genuinely nothing to say before anyone has spoken.
+     Drag it by the header; ▾ minimises to the title bar; a turn expands on click. -->
+<div class="tl" id="tl" hidden>
+  <div class="tlhead" id="tlhead"><b>Turns</b><div class="spacer"></div>
+    <button class="tlbtn" id="tlmin" onclick="toggleTimeline()" title="Minimise">–</button></div>
+  <div class="timeline" id="timeline"></div>
+</div>
 
 <!-- ============ CALL BAR ============ -->
 <div class="callbar chrome" id="callbar" hidden>

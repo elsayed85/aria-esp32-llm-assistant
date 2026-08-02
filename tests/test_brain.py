@@ -70,12 +70,17 @@ class _Tools:
     def __init__(self, result="TOOL OUTPUT"):
         self.result = result
         self.dispatched = []
+        self.call_ids = []
 
     def schemas(self):
         return [{"name": "get_time"}]
 
-    def dispatch(self, name, inp):
+    def family_of(self, name):
+        return "other"
+
+    def dispatch(self, name, inp, call_id=None):
         self.dispatched.append((name, inp))
+        self.call_ids.append(call_id)
         return self.result
 
 

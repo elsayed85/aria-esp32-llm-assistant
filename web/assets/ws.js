@@ -5,6 +5,7 @@
    current truth (state, call, status, rtc, alerts, now-playing), so the UI resyncs itself
    rather than waiting for something to happen. */
 import { applyAlerts } from "./alerts.js";
+import { applyStep, applyTool, applyTurn } from "./activity.js";
 import { bubble, flashSpeech, replyDelta } from "./chat.js";
 import { setCallUI } from "./interact.js";
 import { applyMood, setLevel } from "./motion.js";
@@ -61,6 +62,18 @@ export function connectWS() {
         break;
       case "level":
         setLevel(m.v);
+        break;
+      // The provenance contract (server/pipeline.py): which tool, which stage, which turn.
+      // Transient by nature — unlike `state` there is nothing to replay on reconnect, since
+      // a turn either is or isn't in flight when you arrive.
+      case "turn":
+        applyTurn(m);
+        break;
+      case "step":
+        applyStep(m);
+        break;
+      case "tool":
+        applyTool(m);
         break;
       case "you":
         bubble("You", m.text, "you");
