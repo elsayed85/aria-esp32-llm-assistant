@@ -85,6 +85,7 @@ class Network(BaseModel):
 
 class Server(BaseModel):
     network: Network
+    owner: str = "friend"   # what Aria calls you; templated into the system prompt
     home: Home
     models: Models
     timing: Timing
@@ -116,7 +117,15 @@ class Config(BaseModel):
 
 # ---------------- load ----------------
 def _yaml(name):
-    return yaml.safe_load((CONFIG_DIR / name).read_text()) or {}
+    path = CONFIG_DIR / name
+    if not path.exists():
+        # server.yaml holds the home identity, so it's gitignored and absent on a
+        # fresh clone. Say what to copy rather than dying on a bare FileNotFoundError.
+        example = path.with_suffix(".example.yaml")
+        hint = ("\n  cp config/%s config/%s" % (example.name, name)
+                if example.exists() else "")
+        raise SystemExit("missing config/%s — copy the template first:%s" % (name, hint))
+    return yaml.safe_load(path.read_text()) or {}
 
 
 def _truthy(v):
@@ -138,7 +147,8 @@ def load():
     server = Server(**s)
 
     tmpl = (PROMPTS_DIR / "system.txt").read_text().strip()
-    system_prompt = tmpl.format(home_label=server.home.label,
+    system_prompt = tmpl.format(owner=server.owner,
+                                home_label=server.home.label,
                                 home_station=server.home.station)
 
     config = Config(server=server, device=Device(**d), system_prompt=system_prompt)

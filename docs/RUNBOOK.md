@@ -5,7 +5,7 @@
    Idle ring = rotating rainbow.
 2. **Brain (server)** on the Mac:
    ```bash
-   cd /Users/you/iot
+   cd ~/iot
    nohup ./.venv/bin/python -u -m server > /tmp/aria_dashboard.log 2>&1 &
    ```
    (Use `-u` so logs flush live.) Foreground alternative: `make dash` (runs it and opens the UI).
@@ -113,12 +113,12 @@ not repeated here). These are the ones that matter on a bad evening:
 | `firmware/wifi_config.py` | board WiFi credentials (deployed to the board, gitignored) |
 | `firmware/voice_server.py` | device firmware (deployed as `:main.py`) |
 | `firmware/states_gen.py` | generated ring contract (`make check-states`) — deploy alongside `main.py` |
-| `alerts.json` | pending timers/alarms, re-armed on restart (delete it to clear them) |
+| `aria.db` | SQLite state: pending timers/alarms (re-armed on restart) + long-term memories. Gitignored; delete to clear everything. |
 | `/tmp/aria_dashboard.log` | the server log, if you launched it with the `nohup` line above |
 
 ## Known cleanup / next
 - Debug prints are behind `ARIA_DEBUG=1` (off by default); sentence-streaming TTS landed; alerts
-  persist to `alerts.json`; the conversation is bounded to the last N turns (`models.history_turns`).
+  persist to `aria.db`; the conversation is bounded to the last N turns (`models.history_turns`).
 - Next speed win: true streamed TTS (feed OpenAI PCM to one persistent board `PLAY`) to drop the
   ~0.4 s inter-clip gap entirely; consider mDNS/static lease for the board.
 - Roadmap (screen, camera, wake word, company tools, off-laptop deploy): see [../MASTERPLAN.md](../MASTERPLAN.md).

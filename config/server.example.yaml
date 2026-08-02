@@ -1,24 +1,33 @@
 # Aria server (brain) configuration — how the assistant behaves.
-# Non-secret only. API keys live in .env (ANTHROPIC/OPENAI/GOOGLE_API_KEY).
+#
+# Copy this file to `config/server.yaml` and put your own values in it:
+#
+#     cp config/server.example.yaml config/server.yaml
+#
+# `config/server.yaml` is gitignored, because `home` below is your actual home.
+# Non-secret only — API keys live in .env (ANTHROPIC/OPENAI/GOOGLE_API_KEY).
 # Edit and restart the server (python -m server) to apply.
 
 network:
   host: 127.0.0.1          # localhost-only dashboard
   port: 8000
 
+# What Aria calls you, spoken and in the system prompt.
+owner: "Alex"
+
 # The one home identity. Used for weather/time/trains/holidays defaults, the
-# live-clock line, and web-search locality. (Was duplicated across dashboard.py
-# and the tool sources — now a single source.)
+# live-clock line, and web-search locality — so "what's the weather?" needs no
+# city. Every tool default reads from here; nothing is hardcoded elsewhere.
 home:
-  label: "Springfield, Germany"
-  city: "Springfield"
-  country: "DE"
-  lat: 48.0000
+  label: "Springfield, Germany"   # spoken / holiday label
+  city: "Springfield"             # short name for the live-clock line
+  country: "DE"                   # ISO country code
+  lat: 48.0000                    # used by the keyless weather API
   lon: 11.0000
-  tz: "Europe/Berlin"
-  region: "DE-BY"          # ISO subdivision (regional holiday filter)
-  region_name: "Bavaria"   # human name (web-search locality)
-  station: "Springfield"       # default train station
+  tz: "Europe/Berlin"             # IANA zone
+  region: "DE-BY"                 # ISO subdivision (regional holiday filter)
+  region_name: "Bavaria"          # human name (web-search locality)
+  station: "Springfield"          # default train station (get_trains is German rail)
 
 models:
   llm: "claude-haiku-4-5-20251001"   # fastest measured; overrideable here

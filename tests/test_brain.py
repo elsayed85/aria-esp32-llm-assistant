@@ -96,7 +96,7 @@ def make_brain(client, tools=None, max_turns=20):
     return Brain(client, tools or _Tools(), _States(), model="test-model",
                  max_tokens=500, tool_rounds=8, system="SYSTEM PROMPT.",
                  default_delivery=DEFAULT_DELIVERY, tz="Europe/Berlin",
-                 city="Springfield", max_turns=max_turns)
+                 city="Testville", max_turns=max_turns)
 
 
 class DeliveryCue(unittest.TestCase):
@@ -357,7 +357,7 @@ class SystemPrompt(unittest.TestCase):
         p = self.brain.system_prompt()
         self.assertIn("SYSTEM PROMPT.", p)
         self.assertIn("Right now it is", p)
-        self.assertIn("Springfield", p)
+        self.assertIn("Testville", p)
         self.assertIn("Europe/Berlin", p)
 
     def test_a_bad_timezone_degrades_to_the_bare_prompt(self):

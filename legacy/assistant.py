@@ -21,7 +21,7 @@ import anthropic
 
 SYSTEM = (
     "You are a friendly voice assistant living inside a small ESP32 speaker on "
-    "Alex's desk. Answer in at most two or three short sentences of plain, "
+    "your desk. Answer in at most two or three short sentences of plain, "
     "natural spoken English. Never use markdown, bullet points, emoji, code "
     "blocks, headings, or special symbols. Write only words that sound good read "
     "aloud by a text-to-speech voice."
@@ -32,7 +32,7 @@ def ask(question: str) -> str:
     if not os.environ.get("ANTHROPIC_API_KEY"):
         sys.exit(
             "ERROR: ANTHROPIC_API_KEY is not set.\n"
-            "Run this from a shell where it's exported, or create /Users/you/iot/.env "
+            "Run this from a shell where it's exported, or create <repo>/.env "
             "with a line:  ANTHROPIC_API_KEY=sk-ant-..."
         )
     client = anthropic.Anthropic()

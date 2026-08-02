@@ -11,7 +11,7 @@ from .sources.weather import VALID_INCLUDE
 
 _ANYWHERE = "City or place name. Omit for home."
 #: What the dashboard says when a lookup didn't name a place — every one of these tools
-#: defaults to Alex's home, so "here" is the honest word for it.
+#: defaults to the configured home, so "here" is the honest word for it.
 HERE = "here"
 
 
@@ -37,7 +37,7 @@ class WeatherTool(InfoTool):
         "get_weather",
         "Get current weather or a forecast for any place, via the free Open-Meteo API. "
         "Use for anything about temperature, rain, wind, humidity, UV, or the forecast. "
-        "Omit 'location' for Alex's home in Springfield, Germany; pass a city name "
+        "Omit 'location' for home; pass a city name "
         "(e.g. 'Munich', 'Paris', 'Tokyo') for anywhere else.",
         {"location": {"type": "string", "description": _ANYWHERE},
          "when": {"type": "string", "enum": ["now", "today", "tomorrow", "week"],
@@ -65,8 +65,8 @@ class TimeTool(InfoTool):
     name = "get_time"
     schema = tool_schema(
         "get_time",
-        "Get the current local time and date for a place. Omit 'location' for Alex's "
-        "home in Springfield, Germany; pass a city name for anywhere else.",
+        "Get the current local time and date for a place. Omit 'location' for "
+        "home; pass a city name for anywhere else.",
         {"location": {"type": "string", "description": _ANYWHERE}})
 
     def preview(self, inp):
@@ -82,15 +82,16 @@ class HolidaysTool(InfoTool):
         "get_holidays",
         "Public holidays for a country (default Germany), via the free Nager.Date API. "
         "Use for 'when's the next holiday', 'is X a holiday', or this year's holidays. "
-        "Defaults to nationwide + Alex's state, Bavaria.",
+        "Defaults to nationwide + the home region.",
         {"country": {"type": "string",
                      "description": "Country name or ISO code. Omit for Germany."},
          "when": {"type": "string", "enum": ["next", "year"],
                   "description": "'next' = upcoming holidays (default); 'year' = all "
                                  "this year."},
          "scope": {"type": "string", "enum": ["local", "national", "all"],
-                   "description": "'local' = nationwide + Bavaria (default); 'national' "
-                                  "= nationwide only; 'all' = every regional holiday."}})
+                   "description": "'local' = nationwide + the home region (default); "
+                                  "'national' = nationwide only; 'all' = every "
+                                  "regional holiday."}})
 
     def preview(self, inp):
         country = (inp.get("country") or "").strip()
@@ -108,10 +109,10 @@ class TrainsTool(InfoTool):
         "get_trains",
         "Live train and S-Bahn departures from a German station (Deutsche Bahn realtime). "
         "Use for 'when's my next train', departures, or a trip to another city. Omit "
-        "'station' for Alex's home station, Springfield. Give 'to' to show only trains "
+        "'station' for the home station. Give 'to' to show only trains "
         "heading toward a city (e.g. Munich).",
         {"station": {"type": "string",
-                     "description": "Departure station. Omit for Springfield (home)."},
+                     "description": "Departure station. Omit for the home station."},
          "to": {"type": "string",
                 "description": "Only trains heading toward this city/station."},
          "count": {"type": "integer",

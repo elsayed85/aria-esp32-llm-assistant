@@ -22,7 +22,7 @@ can build its own assistant. (For the file layout, see the tree in the
 | `brain` | the LLM tool loop and the (bounded) conversation |
 | `turns` | one interaction: listen → think → speak |
 | `call` | hands-free mode: turns in a loop, with four ways to end |
-| `scheduler` | timers/alarms/reminders, persisted to `alerts.json` |
+| `scheduler` | timers/alarms/reminders, persisted to `aria.db` |
 | `poller` · `buttons` | the telemetry loop · the K1/K2/K3/BOOT loop |
 
 Run it: `./.venv/bin/python -u -m server` (or `make dash`; see [RUNBOOK.md](RUNBOOK.md) for
@@ -32,7 +32,7 @@ background/restart).
 single `home` identity, timing knobs, voice lines) and `config/device.yaml` (board ip/port +
 audio `fs`/`hold_ms` + firmware wifi/backoff/watchdog); the system prompt is
 `prompts/system.txt`; the state contract (colours/reverts/watchdog) is `server/states.py`.
-Secrets stay in `.env` (API keys). Edit and **restart** the server to apply.
+Secrets stay in `.env` (API keys); your real `config/server.yaml` is gitignored (copy `config/server.example.yaml`). Edit and **restart** the server to apply.
 
 ## A turn, end to end
 ```
@@ -75,11 +75,11 @@ call loop, a typed message — can interleave with it on the single I2S bus.
 ## Tools (LLM function-calling)
 | Tool | What |
 |---|---|
-| `get_weather` / `get_time` | Open-Meteo (keyless); home = Springfield |
+| `get_weather` / `get_time` | Open-Meteo (keyless); home = whatever `config/server.yaml` says |
 | `get_holidays` / `get_trains` | Nager.Date holidays · German rail departures (free instances, occasionally down) |
 | `set_light` / `set_brightness` | Mood ring colour / brightness (board `MOOD`/`BRIGHT`) |
 | `set_volume` / `chime` | Speaker volume / beep |
-| `set_timer` / `set_alarm` / `set_reminder` / `list_alerts` / `cancel_alert` | Scheduler (persisted to `alerts.json`; re-armed on restart) |
+| `set_timer` / `set_alarm` / `set_reminder` / `list_alerts` / `cancel_alert` | Scheduler (persisted to `aria.db`; re-armed on restart) |
 | `speak_text` | Multilingual voice via Gemini TTS (slow — non-English only) |
 | `play_music` / `search_music_library` / `play_playlist` / `music_control` / `add_to_library` | Local music library (`server/music/`): search it, play a song or a shuffled playlist, next/pause/resume/stop, and download new songs (yt-dlp; the last is availability-gated when yt-dlp is missing) |
 | `end_call` | Hang up the current hands-free call |

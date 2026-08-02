@@ -9,6 +9,11 @@ music/cookies.txt
 *.pem
 *.key
 
+# ─── Personal, not secret ─────────────────────────────────────────────────
+# Your real home identity (city, coordinates, train station) + what Aria calls
+# you. The committed template is config/server.example.yaml — copy it to start.
+config/server.yaml
+
 # ─── Python env / caches ──────────────────────────────────────────────────
 .venv/
 __pycache__/

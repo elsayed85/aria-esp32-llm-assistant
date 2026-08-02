@@ -1,0 +1,30 @@
+# Aria — server-side dependencies.  Install into a venv:
+#
+#     python3 -m venv .venv
+#     ./.venv/bin/pip install -r requirements.txt
+#
+# ── Python version ────────────────────────────────────────────────────────────
+# Requires Python 3.9–3.12. The audio path (server/audio/dsp.py, audio/stt.py,
+# device/recorder.py, gemini_ears.py) uses the stdlib `audioop` module, which PEP
+# 594 removed in Python 3.13. On 3.13+ also install the backport: audioop-lts
+
+# ── Brain: the LLM, speech-to-text and text-to-speech ────────────────────────
+anthropic==0.117.0        # Claude — the reply + the tool loop
+openai==2.46.0            # Whisper/gpt-4o transcription + gpt-4o-mini-tts
+google-genai==1.47.0      # Gemini Live ("ears" in call mode) + multilingual TTS
+
+# ── Server: the dashboard, its WebSocket bus and the HTTP API ────────────────
+fastapi==0.128.8
+uvicorn==0.39.0
+pydantic==2.13.4          # the typed config models in server/config.py
+httpx==0.28.1             # the keyless data sources (weather/time/holidays/trains)
+PyYAML==6.0.3             # config/*.yaml
+
+# ── Board: flashing and file transfer over USB (the Makefile targets) ────────
+esptool==4.12.0           # make flash / erase
+mpremote==1.28.0          # make deploy / repl / ls / cp
+
+# ── Optional: the music library degrades gracefully without these ────────────
+# server/music/library.py checks `can_download`; tags.py falls back to filenames.
+mutagen==1.47.0           # read artist/title tags instead of guessing from the name
+yt-dlp==2025.10.14        # add_to_library: fetch a song that isn't local yet

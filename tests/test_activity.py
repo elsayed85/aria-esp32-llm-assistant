@@ -36,7 +36,7 @@ def every_tool():
     what each class *declares* — its family, and that its preview survives odd input.
     """
     return [*info_tools(),
-            WebSearchTool(city="Springfield", region="Bavaria", country="DE",
+            WebSearchTool(city="Testville", region="Teststate", country="DE",
                           tz="Europe/Berlin", max_uses=3),
             *music_tools(None, None, None),
             *device_tools(None, None),

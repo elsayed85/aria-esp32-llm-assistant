@@ -11,7 +11,7 @@ whole feature with one real run:
 
 Nothing here works until you have an OAuth client_id from Anghami (the public
 developer portal is not live yet — see docs/ANGHAMI.md). Put credentials in
-/Users/you/iot/.env:
+<repo>/.env:
 
     ANGHAMI_CLIENT_ID=...            # required (from the Anghami dev portal / partnership)
     ANGHAMI_REDIRECT_URI=http://127.0.0.1:8765/callback   # must match what you registered

@@ -5,8 +5,10 @@ ESP32-S3-AUDIO-Board**. Press a button, ask a question, hear an answer. Runs on 
 powerbank/battery + WiFi; the "brain" (speech-to-text, LLM, text-to-speech, tools)
 runs on a small server (your Mac now → a Pi/cloud later).
 
-> This folder is the single source of truth. If something here disagrees with an old
-> note elsewhere, trust this.
+> Start at the [root README](../README.md) — it covers the architecture, the design
+> principles, the full feature set and setup in one place. This folder is the deep
+> reference for each layer. If something here disagrees with an old note elsewhere,
+> trust this.
 
 ## The docs
 | File | What's in it |
